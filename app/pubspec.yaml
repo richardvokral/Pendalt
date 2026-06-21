@@ -1,0 +1,47 @@
+name: pendant_lifelog
+description: "Pendant Lifelog: continuous on-device BLE audio capture for the Limitless Pendant."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.2
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  cupertino_icons: ^1.0.8
+
+  # --- BLE (M0). Pinned: this is the drop-in transport library. ---
+  flutter_blue_plus: ^2.3.9
+
+  # --- Runtime BLE permissions (Android 12+ scan/connect) ---
+  permission_handler: ^12.0.0
+
+  # --- Foreground service so capture survives screen-off (M1) ---
+  flutter_foreground_task: ^9.1.0
+
+  # --- Filesystem: append-only audio store ---
+  path_provider: ^2.1.4
+  path: ^1.9.0
+
+  # --- Structured logging on the BLE/recording path ---
+  logger: ^2.4.0
+
+  # NOTE: the per-frame index is a lossless append-only JSONL sidecar for now
+  # (byte offset, length, timestamp, source). A SQLite/drift index can replace
+  # it later for query performance — see docs/decisions.md.
+  #
+  # NOTE: Opus decode (opus_dart / opus_flutter*) is added at the M1 playback-test
+  # step only. Capture stores raw Opus packets losslessly and never decodes them,
+  # so the decode dependency is intentionally deferred (see docs/decisions.md).
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

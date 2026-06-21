@@ -58,18 +58,29 @@ For this phase, only the first two boxes matter.
 
 ## BLE reuse map (Omi — MIT licensed)
 
-Source repo: `BasedHardware/omi`, the `app/` Flutter project. Paths below are from Omi's crash traces — **confirm against the live repo, they may move.**
+Source repo: `BasedHardware/omi`, the `app/` Flutter project. **Verified against the live repo (2026-06).** The four unknowns are now discovered — see `docs/ble-protocol.md`.
 
-| File | Take this |
+> ⚠️ **Correction:** the old claim *"Omi uses flutter_blue_plus"* is **wrong**.
+> Omi now uses a **native BLE transport via Pigeon** (no flutter_blue_plus in its
+> pubspec). Its protocol class depends only on a small `DeviceTransport`
+> interface, so we lift the protocol **verbatim** and supply our **own**
+> flutter_blue_plus transport. flutter_blue_plus is *our* choice, not Omi's.
+
+| Omi file (real path) | What we did |
 |---|---|
-| `lib/.../devices/transports/ble_transport.dart` | `BleTransport` — low-level read/write/notify over flutter_blue_plus. |
-| `lib/.../devices/limitless_connection.dart` | **Most important.** `LimitlessDeviceConnection` — `connect()`, `_initialize()` (the handshake that starts the audio stream), the audio characteristic subscription, and the **codec/framing**. |
-| `lib/.../devices/custom_connection.dart` | `CustomDeviceConnection` — `_sendCommand`, battery read, keepalive patterns. |
-| `lib/.../devices/devices.dart` | `DeviceService` — `discover`, `ensureConnection`, `_connectToDevice`. |
-| `lib/.../device_provider.dart` | `DeviceProvider` — scan/connect lifecycle, periodic reconnect. |
+| `app/lib/services/devices/limitless_connection.dart` | **Most important.** Lifted **verbatim** → `app/lib/ble/limitless_connection.dart` (handshake, Opus framing, flash-page/backlog parsing). |
+| `app/lib/services/devices/models.dart` | UUID constants → `app/lib/ble/ble_constants.dart`. |
+| `app/lib/services/devices/transports/device_transport.dart` | Interface kept verbatim → `app/lib/ble/device_transport.dart`. |
+| `app/lib/services/devices/device_connection.dart` | Trimmed to a shim base → `app/lib/ble/device_connection.dart`. |
+| `app/lib/services/devices/transports/native_ble_transport.dart` | **Not reused** (native/Pigeon). Replaced by our `app/lib/ble/flutter_blue_plus_transport.dart`. |
 
-- **BLE library: `flutter_blue_plus`** (what Omi uses). Do not swap it — that loses the drop-in benefit. **Pin a specific version** in `pubspec.yaml`.
-- Reading these answers the four unknowns: (a) UUIDs, (b) handshake byte sequence, (c) audio codec + frame format, (d) how backlog arrives on reconnect and how timestamps are carried.
+- **BLE library: `flutter_blue_plus`** (our choice; pinned `2.3.9`). ⚠️ v2.x is
+  **dual-licensed** — `connect()` requires a `License`; we use `License.nonprofit`.
+  Commercial use needs a paid license (see `docs/decisions.md`).
+- Discovered answers (full detail in `docs/ble-protocol.md`): (a) UUIDs
+  `632de001/002/003`; (b) handshake = time-sync then enable-data-stream writes to
+  TX; (c) Opus `opusFS320`, 16 kHz, 20 ms frames; (d) backlog = `enableBatchMode`
+  flash-page download, each page timestamped (the stitch key). Pendant requires bonding.
 
 ---
 
