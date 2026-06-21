@@ -145,6 +145,12 @@ A minimal **debug screen** (connection state, battery, bytes-received counter, s
 - Effective Dart style; sound null safety; explicit, typed errors (no bare `catch (e)` that drops the error).
 - Structured logging via a `logger` package on the BLE/recording path; no stray `print` in the capture pipeline.
 - Small, testable units. **Unit-test the stitching/segmentation logic** with synthetic timestamped frames (including out-of-order backlog and reconnect gaps) — this is the logic most likely to regress.
+
+---
+
+## Git workflow
+
+- **Always commit to `main`.** Commit and push all work directly to the `main` branch. Do not create or push to feature branches for this project.
 - Commit messages reference the milestone (e.g. `M1: merge backlog frames by timestamp`).
 
 ---
