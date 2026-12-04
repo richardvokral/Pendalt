@@ -82,7 +82,11 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
   flutter_foreground_task 9.2.2, permission_handler 12.0.3, logger 2.7.0,
   path_provider 2.1.6. Flutter 3.44.2 / Dart 3.12.2.
-- Android: `minSdk 26`, `compileSdk 35`, `targetSdk 35`.
+- Android: `minSdk 26`, `compileSdk 36` (required by flutter_blue_plus_android and shared_preferences_android), `targetSdk 35`.
+- ⚠️ Flutter warns that `flutter_foreground_task` 9.2.2 still applies the Kotlin
+  Gradle Plugin, and that future Flutter versions will refuse to build such
+  plugins. It builds today; upgrade the plugin (or pin Flutter) before bumping
+  Flutter past 3.44.
 
 ## Verification status
 

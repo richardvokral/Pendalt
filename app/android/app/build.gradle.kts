@@ -6,9 +6,10 @@ plugins {
 
 android {
     namespace = "com.pendalt.pendant_lifelog"
-    // Explicit per CLAUDE.md / Android 14+ foreground-service-type requirements.
-    // Bump compileSdk to 36 if a plugin demands it.
-    compileSdk = 35
+    // 36 is required: flutter_blue_plus_android and shared_preferences_android
+    // fail checkDebugAarMetadata against 35. compileSdk only exposes newer APIs
+    // at build time; runtime behaviour is governed by targetSdk (kept at 35).
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
