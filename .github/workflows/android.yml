@@ -1,0 +1,92 @@
+# Builds installable Android APKs in the cloud — no Android Studio needed.
+# Download them from the run's "Artifacts" section (see app/README.md).
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', '.github/workflows/android.yml']
+  pull_request:
+    paths: ['app/**', '.github/workflows/android.yml']
+  workflow_dispatch: # "Run workflow" button in the Actions tab
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.44.2 # keep in sync with pubspec.lock / docs/decisions.md
+          cache: true
+
+      - name: Dependencies (exactly as locked)
+        run: flutter pub get --enforce-lockfile
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Unit tests
+        run: flutter test
+
+      # One stable key for every build so a new APK installs over the old one
+      # (a different key forces an uninstall, which deletes recordings).
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/pendalt.p12"
+            echo "PENDALT_KEYSTORE=$RUNNER_TEMP/pendalt.p12" >> "$GITHUB_ENV"
+            echo "Using the stable signing key from repository secrets."
+          else
+            echo "::warning title=No stable signing key::ANDROID_KEYSTORE_BASE64 is not set, so this APK is signed with a throwaway key and will NOT install over a previous build. Add the secrets described in app/README.md."
+          fi
+
+      - name: Build APKs (debug + release)
+        env:
+          PENDALT_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PENDALT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          PENDALT_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build apk --debug
+          flutter build apk --release
+          short_sha="${GITHUB_SHA::7}"
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-debug.apk "dist/pendalt-${short_sha}-debug.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/pendalt-${short_sha}-release.apk"
+          echo "SHORT_SHA=${short_sha}" >> "$GITHUB_ENV"
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pendalt-debug-${{ env.SHORT_SHA }}
+          path: app/dist/*-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pendalt-release-${{ env.SHORT_SHA }}
+          path: app/dist/*-release.apk
+          if-no-files-found: error
+          retention-days: 30

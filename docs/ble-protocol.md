@@ -75,7 +75,36 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
 - Our app assigns each backlog frame `timestamp = pageTimestamp + i × 20 ms` and
   merges live + backlog into one timeline by timestamp
   (`app/lib/recording/frame_stitcher.dart`). Reconnect never starts a new
-  conversation.
+  conversation. A page timestamp below 2020-01-01 (the pendant sends `0` when a
+  page has none — same threshold as Omi) is treated as missing: the page is
+  placed at its arrival time and a warning is logged.
+- **Frame identity (de-duplication)** is assigned in
+  `app/lib/recording/frame_factory.dart` and stored in `index.jsonl` (`id`):
+  - backlog: `B<session>:<seq>:<index>:<rawPageTimestamp>:<i>` — every identifier
+    the pendant sent for the page, plus the frame's position `i` in the page. A
+    re-delivered page dedupes; two different pages never collide. (The old key
+    `session + i` dropped every page after the first one in a session, because
+    `i` restarts at 0 on each page.)
+  - live: `L<streamEpochMs>:<n>` — a per-stream counter, because byte-identical
+    silence frames can arrive in the same millisecond.
+
+## Reconnect
+
+`FlutterBluePlusTransport` (our code) handles link loss:
+1. When the link drops while the app wants to be connected, it logs the disconnect
+   reason and reports `disconnected`.
+2. It retries with exponential backoff (1 s → 30 s cap, unlimited;
+   `ReconnectSupervisor`, 15 s per attempt).
+3. Each attempt reconnects, re-requests MTU and connection priority, and
+   **re-discovers services**, because characteristic handles don't survive a
+   disconnect. The full GATT table is logged.
+4. Only after that does it report `connected`. Omi's `LimitlessDeviceConnection`
+   then re-subscribes to RX and re-sends enable-data-stream
+   (`_handleTransportReconnected`), so audio keeps flowing into the **same**
+   session file.
+
+Pulling the backlog after a reconnect is still manual ("Pull backlog") until
+open question 1 (ACK) is answered on-device.
 
 ## Open questions / device-discovery TODOs
 
@@ -84,10 +113,26 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
    (`_encodeAcknowledgeProcessedData`, field 7). When/whether the pendant
    requires ACKs to advance the backlog download is unconfirmed. Wire this in M1
    once observed on-device.
+   The app now logs the highest page `index` it has drained during a batch
+   download (`RecordingController._drainBatchPages`) — use it when testing ACKs.
 2. ⚠️ **Per-frame live timestamps.** We currently stamp live frames with arrival
-   time. Confirm this aligns with backlog page timestamps so overlap dedupe works.
+   time, and live and backlog frames have different ids, so if the pendant's
+   backlog repeats audio that was already streamed live, that audio is currently
+   stored **twice** (nothing is lost). Real-time payloads are parsed with the same
+   flash-page parser, so they may carry a page timestamp: check on-device whether
+   live audio can use the pendant's clock and a page-based id, which would make
+   live/backlog overlap dedupe automatically.
 3. ⚠️ **Bonding flow.** Confirm the pendant pairs cleanly via `createBond()` and
    that RX notify only works post-bond.
 4. ⚠️ **Keepalive.** `onNetworkSocketReconnected()` re-sends enable-data-stream;
    check whether a periodic keepalive is needed to avoid the stream stopping.
 5. ⚠️ **MTU.** Omi does MTU natively; verify 512 is granted and improves throughput.
+   (The negotiated value is logged on every connect.)
+6. ⚠️ **Unparsed notifications in real-time mode.** Notifications that fail
+   `_parseBlePacket` are appended to `LimitlessDeviceConnection._rawDataBuffer`.
+   Omi's consumer drains that buffer via `extractFramesWithSessionInfo()`,
+   heuristically extracting Opus frames from it. We don't call that in real-time
+   mode: it's unclear whether those bytes are audio or status packets, and
+   draining would consume them. On-device: check whether this happens at all. If
+   it does, the buffer grows and those bytes are not recorded, so decide
+   how to handle them.

@@ -130,6 +130,10 @@ adb logcat | grep -iE "ble|gatt|bluetooth"   # native BLE debugging
 flutter test                     # unit tests (stitching/segmentation logic)
 ```
 
+No Android Studio needed: `.github/workflows/android.yml` runs analyze + tests and
+builds signed debug/release APKs on every push to `main` (download + signing
+setup: `app/README.md`).
+
 ---
 
 ## Project structure

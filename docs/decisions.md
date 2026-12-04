@@ -41,6 +41,42 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   BLE + recording run in the main isolate; the service just holds the process
   alive with a persistent notification (`flutter_foreground_task`).
 
+## M0/M1 review fixes (2026-12)
+
+- **Frame identity is explicit (`AudioFrame.id`, `FrameFactory`).** The old
+  dedupe key `session + in-page index` made every flash page after the first in
+  a pendant session look like a duplicate (verified with a probe: 2 pages in,
+  1 kept). Identity is now assigned by the producer and persisted in
+  `index.jsonl`; `timestamp + content hash` is only a fallback for frames
+  without an id. Live frames get a per-stream counter because identical silence
+  frames can share a millisecond.
+- **Release builds log.** `ble_logging.dart` uses `ProductionFilter`. The
+  `logger` package's default `DevelopmentFilter` drops everything when asserts
+  are off, which would leave `flutter run --release` silent on the phone.
+- **Reconnect lives in our transport, not in Omi's class.**
+  `FlutterBluePlusTransport` reconnects with exponential backoff
+  (`ReconnectSupervisor`: 1 s → 30 s, unlimited, 15 s per attempt) and reports
+  `connected` only after MTU, priority and service re-discovery. That's the
+  signal Omi's verbatim `LimitlessDeviceConnection` already listens for to
+  re-subscribe and re-send enable-data-stream. Direct connect attempts were
+  chosen over Android `autoConnect` for faster reconnects. `autoConnect`
+  (`mtu: null`) is a battery optimization to revisit after M1 if long absences
+  drain the phone.
+- **Nothing in RAM grows with recording length.** The controller no longer
+  keeps a whole-session `FrameStitcher` (it held every frame's bytes just for a
+  counter). The merged timeline is built from the stored index on demand.
+  During a backlog download the controller also drains Omi's internal
+  `_completedFlashPages` list every 5 s via `extractFramesWithSessionInfo()`,
+  which Omi's own consumer does by polling. Those frames are already on disk via
+  the page stream, so the drained copy is discarded. Omi's file is not edited.
+- **APKs are built by GitHub Actions** (`.github/workflows/android.yml`,
+  free for this public repo). The workflow builds debug and release APKs after
+  analyze and test pass. Signing uses one stable key from repository secrets
+  (`PENDALT_KEYSTORE*` env → `signingConfigs.stable`): Android refuses an update
+  signed with a different key, and uninstalling would delete on-phone
+  recordings. Without the secrets the build still works, with a throwaway key
+  and a warning.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -50,9 +86,9 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 
 ## Verification status
 
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (19 tests for the
-  stitcher + segmenter, incl. out-of-order backlog, reconnect-gap continuity,
-  dedupe). The whole app compiles.
+- ✅ In-container: `flutter analyze` clean; `flutter test` green (stitcher,
+  segmenter, frame factory incl. multi-page backlog, store round-trip, reconnect
+  backoff, release-mode logging). The whole app compiles.
 - ⛔ Device-dependent (must run on a real phone — BLE can't run in CI/emulator):
   M0 (connect→handshake→bytes-to-file) and M1 (screen-off survival, reconnect
   backlog merge, playback continuity).

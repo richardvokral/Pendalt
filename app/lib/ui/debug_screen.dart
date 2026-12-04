@@ -206,8 +206,8 @@ class _DebugScreenState extends State<DebugScreen> {
               builder: (_, b, _) => _kv('Bytes received', '$b'),
             ),
             ValueListenableBuilder<int>(
-              valueListenable: _controller.uniqueFrames,
-              builder: (_, f, _) => _kv('Unique frames', '$f'),
+              valueListenable: _controller.framesReceived,
+              builder: (_, f, _) => _kv('Frames received', '$f'),
             ),
             ValueListenableBuilder<int>(
               valueListenable: _controller.batteryLevel,

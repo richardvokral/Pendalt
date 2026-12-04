@@ -8,31 +8,35 @@ import '../ble/ble_types.dart';
 import '../ble/flutter_blue_plus_transport.dart';
 import '../ble/limitless_connection.dart';
 import 'audio_frame.dart';
-import 'frame_stitcher.dart';
+import 'frame_factory.dart';
 import 'recording_store.dart';
 
-/// opusFS320 = Opus @16 kHz, 20 ms frames (50 fps). Used to assign per-frame
-/// timestamps within a backlog flash page.
-const int kOpusFrameMs = 20;
-
 /// Orchestrates M0/M1 capture: connect → handshake (inside the connection) →
-/// subscribe to live audio + backlog flash pages → stitch by timestamp → append
-/// losslessly to the store. Pure wiring; the testable logic lives in
-/// [FrameStitcher]/[ConversationSegmenter].
+/// subscribe to live audio + backlog flash pages → append losslessly to the
+/// store. Pure wiring; the testable logic lives in [FrameFactory],
+/// `FrameStitcher` and `ConversationSegmenter`.
+///
+/// Memory: nothing here grows with recording length. Frames go straight to
+/// disk; the merged timeline is built from the stored index when needed
+/// (`RecordingStore.loadFrames` + `FrameStitcher.stitch`), never kept in RAM
+/// for the whole session.
 class RecordingController {
+  /// How often backlog pages are drained from LimitlessDeviceConnection.
+  static const Duration batchDrainInterval = Duration(seconds: 5);
+
   LimitlessDeviceConnection? _conn;
   FlutterBluePlusTransport? _transport;
   RecordingStore? _store;
-
-  final FrameStitcher stitcher = FrameStitcher();
+  FrameFactory? _frames;
 
   StreamSubscription? _audioSub;
   StreamSubscription? _flashSub;
+  Timer? _batchDrainTimer;
 
   final ValueNotifier<DeviceConnectionState> connectionState =
       ValueNotifier(DeviceConnectionState.disconnected);
   final ValueNotifier<int> bytesReceived = ValueNotifier(0);
-  final ValueNotifier<int> uniqueFrames = ValueNotifier(0);
+  final ValueNotifier<int> framesReceived = ValueNotifier(0);
   final ValueNotifier<int> batteryLevel = ValueNotifier(-1);
   final ValueNotifier<bool> backlogSyncing = ValueNotifier(false);
   final ValueNotifier<String?> sessionDir = ValueNotifier(null);
@@ -41,67 +45,96 @@ class RecordingController {
   RecordingSession? get session => _store?.session;
 
   /// Connect to [deviceId], run the handshake, and start capturing.
+  ///
+  /// After this succeeds, link drops are handled by the transport (automatic
+  /// reconnect with backoff) and capture continues into the same session.
   Future<void> connect(String deviceId) async {
+    if (_conn != null) {
+      throw StateError('Already connected/connecting — disconnect first.');
+    }
     status.value = 'connecting';
+    try {
+      final dir = await getApplicationDocumentsDirectory();
+      _store = RecordingStore(dir);
+      final session = await _store!.startSession();
+      sessionDir.value = session.dir;
+      _frames = FrameFactory(streamEpochMs: DateTime.now().millisecondsSinceEpoch);
 
-    final dir = await getApplicationDocumentsDirectory();
-    _store = RecordingStore(dir);
-    final session = await _store!.startSession();
-    sessionDir.value = session.dir;
+      _transport = FlutterBluePlusTransport(deviceId, requiresBond: true);
+      _conn = LimitlessDeviceConnection(_transport!);
 
-    _transport = FlutterBluePlusTransport(deviceId, requiresBond: true);
-    _conn = LimitlessDeviceConnection(_transport!);
+      await _conn!.connect(onConnectionStateChanged: (id, s) {
+        Logger.info('RecordingController: $id is now ${s.name}');
+        connectionState.value = s;
+      });
+      connectionState.value = DeviceConnectionState.connected;
 
-    await _conn!.connect(onConnectionStateChanged: (id, s) {
-      connectionState.value = s;
-    });
-    connectionState.value = DeviceConnectionState.connected;
-
-    _audioSub = await _conn!.performGetBleAudioBytesListener(
-      onAudioBytesReceived: _onLiveFrame,
-    );
-    _flashSub = _conn!.getFlashPageStream().listen(_onFlashPage);
+      _audioSub = await _conn!.performGetBleAudioBytesListener(
+        onAudioBytesReceived: _onLiveFrame,
+      );
+      if (_audioSub == null) {
+        throw StateError('Audio listener unavailable: device not initialized');
+      }
+      _flashSub = _conn!.getFlashPageStream().listen(_onFlashPage);
+      _batchDrainTimer = Timer.periodic(batchDrainInterval, (_) => _drainBatchPages());
+    } catch (e, st) {
+      Logger.error('RecordingController: connect to $deviceId failed: $e\n$st');
+      // Tear everything down so no orphaned link / reconnect loop survives.
+      await disconnect();
+      status.value = 'connect failed';
+      rethrow;
+    }
 
     try {
       batteryLevel.value = await _conn!.performRetrieveBatteryLevel();
     } catch (e) {
-      Logger.debug('battery read failed: $e');
+      Logger.warning('RecordingController: battery read failed: $e');
     }
 
     status.value = 'recording';
   }
 
   void _onLiveFrame(List<int> bytes) {
-    _ingest(AudioFrame(
-      timestampMs: DateTime.now().millisecondsSinceEpoch,
-      bytes: Uint8List.fromList(bytes),
-      source: FrameSource.live,
-    ));
+    _ingest(_frames!.live(bytes, receivedAtMs: DateTime.now().millisecondsSinceEpoch));
   }
 
   void _onFlashPage(Map<String, dynamic> page) {
-    final frames = (page['opus_frames'] as List?)?.cast<List<int>>() ?? const <List<int>>[];
-    final baseTs = (page['timestamp_ms'] as int?) ?? DateTime.now().millisecondsSinceEpoch;
-    final sid = page['session'] as int?;
-    for (var i = 0; i < frames.length; i++) {
-      _ingest(AudioFrame(
-        timestampMs: baseTs + i * kOpusFrameMs,
-        bytes: Uint8List.fromList(frames[i]),
-        source: FrameSource.backlog,
-        sessionId: sid,
-        sequence: i,
-      ));
-    }
+    final frames = FrameFactory.fromFlashPage(
+      page,
+      receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    frames.forEach(_ingest);
   }
 
   void _ingest(AudioFrame frame) {
-    stitcher.add(frame);
     bytesReceived.value += frame.bytes.length;
-    uniqueFrames.value = stitcher.frameCount;
+    framesReceived.value += 1;
     // Persist losslessly; never silently swallow a write error.
-    _store?.append(frame).catchError((Object e) {
-      Logger.debug('RecordingStore.append failed: $e');
+    _store?.append(frame).catchError((Object e, StackTrace st) {
+      Logger.error('RecordingController: RecordingStore.append FAILED for $frame: $e\n$st');
+      status.value = 'WRITE ERROR: $e';
     });
+  }
+
+  /// LimitlessDeviceConnection (Omi, verbatim) also keeps every received flash
+  /// page in an internal list until its consumer calls
+  /// `extractFramesWithSessionInfo()` — Omi polls that; we take pages from
+  /// `getFlashPageStream()` instead (per-page timestamps), so without draining
+  /// that list holds the entire backlog in RAM.
+  ///
+  /// Every page in the list was already delivered on the stream (and written
+  /// to disk) — both happen together in `_handleStorageBuffer`, and the stream
+  /// listener runs before this timer — so the returned frames are discarded.
+  /// Only called in batch mode: in real-time mode the same method consumes a
+  /// different buffer (see docs/ble-protocol.md, open question 6).
+  void _drainBatchPages() {
+    final conn = _conn;
+    if (conn == null || !conn.isBatchMode) return;
+    final drained = conn.extractFramesWithSessionInfo();
+    if (drained == null) return;
+    Logger.debug('RecordingController: drained batch buffer — '
+        '${(drained['opus_frames'] as List).length} frames already stored, '
+        'max page index ${drained['max_index']} (not ACKed yet: open question 1)');
   }
 
   /// M1: pull the pendant's offloaded backlog (flash pages) over BLE.
@@ -112,11 +145,14 @@ class RecordingController {
 
   /// Return to live streaming.
   Future<void> stopBacklogSync() async {
+    _drainBatchPages();
     await _conn?.enableRealTimeMode();
     backlogSyncing.value = false;
   }
 
   Future<void> disconnect() async {
+    _batchDrainTimer?.cancel();
+    _batchDrainTimer = null;
     await _audioSub?.cancel();
     await _flashSub?.cancel();
     _audioSub = null;
@@ -124,21 +160,27 @@ class RecordingController {
     try {
       await _conn?.disconnect();
     } catch (e) {
-      Logger.debug('disconnect error: $e');
+      Logger.warning('RecordingController: disconnect error: $e');
     }
-    await _store?.close();
+    try {
+      await _store?.close();
+    } catch (e, st) {
+      Logger.error('RecordingController: closing the recording store failed: $e\n$st');
+    }
     await _transport?.dispose();
     _conn = null;
     _transport = null;
+    _frames = null;
     backlogSyncing.value = false;
     status.value = 'idle';
     connectionState.value = DeviceConnectionState.disconnected;
   }
 
   void dispose() {
+    _batchDrainTimer?.cancel();
     connectionState.dispose();
     bytesReceived.dispose();
-    uniqueFrames.dispose();
+    framesReceived.dispose();
     batteryLevel.dispose();
     backlogSyncing.dispose();
     sessionDir.dispose();

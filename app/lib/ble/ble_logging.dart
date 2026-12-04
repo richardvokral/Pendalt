@@ -6,9 +6,21 @@
 // package, satisfying CLAUDE.md's "log everything on the BLE/recording path;
 // no empty catches" rule.
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:logger/logger.dart' as pkg;
 
+/// Filter for the capture-path logger.
+///
+/// Must be a [pkg.ProductionFilter]: the `logger` package's default
+/// `DevelopmentFilter` only logs while asserts are enabled, i.e. it silently
+/// drops EVERY message in release and profile builds — exactly the builds we
+/// run on the phone for M0/M1. Output goes to logcat (tag `flutter`).
+@visibleForTesting
+final pkg.LogFilter bleLogFilter = pkg.ProductionFilter();
+
 final pkg.Logger _log = pkg.Logger(
+  filter: bleLogFilter,
+  level: pkg.Level.debug,
   printer: pkg.SimplePrinter(printTime: true, colors: false),
 );
 

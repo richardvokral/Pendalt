@@ -20,10 +20,10 @@ class RecordingSession {
 ///
 /// Frames are written EXACTLY as received, in arrival order, to `audio.bin`.
 /// A parallel `index.jsonl` records, per frame: byte offset, length, capture
-/// timestamp, source (live|backlog) and any device ordering hints. Physical
-/// order = arrival order; the *logical* timeline is reconstructed by
-/// [FrameStitcher] over the index, so live + backlog merge by timestamp without
-/// ever rewriting (or fragmenting) the file.
+/// timestamp, source (live|backlog), the frame's dedupe identity and any
+/// device metadata. Physical order = arrival order; the *logical* timeline is
+/// reconstructed by [FrameStitcher] over the index, so live + backlog merge by
+/// timestamp without ever rewriting (or fragmenting) the file.
 class RecordingStore {
   final Directory baseDir;
 
@@ -83,6 +83,7 @@ class RecordingStore {
         'l': frame.bytes.length,
         'ts': frame.timestampMs,
         'src': frame.source.name,
+        if (frame.id != null) 'id': frame.id,
         if (frame.sessionId != null) 'sid': frame.sessionId,
         if (frame.sequence != null) 'seq': frame.sequence,
       }));
@@ -124,6 +125,7 @@ class RecordingStore {
         timestampMs: m['ts'] as int,
         bytes: Uint8List.sublistView(audioBytes, o, o + l),
         source: (m['src'] as String) == 'backlog' ? FrameSource.backlog : FrameSource.live,
+        id: m['id'] as String?,
         sessionId: m['sid'] as int?,
         sequence: m['seq'] as int?,
       ));

@@ -26,11 +26,29 @@ android {
         versionName = flutter.versionName
     }
 
+    // One STABLE signing key for every build, so each new APK installs over the
+    // previous one. Android refuses an update signed with a different key, and
+    // uninstalling first would delete the recordings in the app's private
+    // storage. CI provides the key from repository secrets (see app/README.md);
+    // without PENDALT_KEYSTORE, builds fall back to this machine's debug key.
+    val stableKeystore: String? = System.getenv("PENDALT_KEYSTORE")
+    signingConfigs {
+        if (stableKeystore != null) {
+            create("stable") {
+                storeFile = file(stableKeystore)
+                storePassword = System.getenv("PENDALT_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("PENDALT_KEY_ALIAS")
+                keyPassword = System.getenv("PENDALT_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
-        release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+        getByName("debug") {
+            signingConfigs.findByName("stable")?.let { signingConfig = it }
+        }
+        getByName("release") {
+            signingConfig = signingConfigs.findByName("stable") ?: signingConfigs.getByName("debug")
         }
     }
 }

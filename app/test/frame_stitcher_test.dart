@@ -7,6 +7,7 @@ import 'package:pendant_lifelog/recording/frame_stitcher.dart';
 AudioFrame frame(
   int ts, {
   FrameSource source = FrameSource.live,
+  String? id,
   int? session,
   int? seq,
   List<int>? bytes,
@@ -15,6 +16,7 @@ AudioFrame frame(
       timestampMs: ts,
       bytes: Uint8List.fromList(bytes ?? [ts & 0xff, (ts >> 8) & 0xff]),
       source: source,
+      id: id,
       sessionId: session,
       sequence: seq,
     );
@@ -72,18 +74,34 @@ void main() {
       expect(s.frameCount, 1);
     });
 
-    test('drops duplicates by session+sequence even across sources', () {
+    test('drops duplicates by producer id even across sources and timestamps', () {
       final s = FrameStitcher()
-        ..addLive(frame(100, session: 7, seq: 42))
-        ..addBacklog([frame(105, source: FrameSource.backlog, session: 7, seq: 42)]);
+        ..addLive(frame(100, id: 'X:42'))
+        ..addBacklog([frame(105, source: FrameSource.backlog, id: 'X:42')]);
       expect(s.frameCount, 1);
     });
 
     test('first frame added wins on duplicate (live over later backlog)', () {
       final s = FrameStitcher()
-        ..addLive(frame(100, session: 7, seq: 42))
-        ..addBacklog([frame(100, source: FrameSource.backlog, session: 7, seq: 42)]);
+        ..addLive(frame(100, id: 'X:42'))
+        ..addBacklog([frame(100, source: FrameSource.backlog, id: 'X:42')]);
       expect(s.timeline.single.source, FrameSource.live);
+    });
+
+    test('session+sequence alone is NOT an identity (sequence restarts per page)', () {
+      // Regression: backlog frames used to be keyed by (session, in-page index),
+      // so every flash page after the first was dropped as a "duplicate".
+      final s = FrameStitcher()
+        ..addBacklog([frame(1000, source: FrameSource.backlog, session: 5, seq: 0)])
+        ..addBacklog([frame(1060, source: FrameSource.backlog, session: 5, seq: 0)]);
+      expect(s.frameCount, 2);
+    });
+
+    test('distinct ids are kept even when bytes and timestamp are identical', () {
+      final s = FrameStitcher()
+        ..add(frame(100, id: 'L1:0', bytes: [0xf8, 0xff, 0xfe]))
+        ..add(frame(100, id: 'L1:1', bytes: [0xf8, 0xff, 0xfe]));
+      expect(s.frameCount, 2);
     });
 
     test('distinct frames are all kept', () {

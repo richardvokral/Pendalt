@@ -1,17 +1,77 @@
 # pendant_lifelog
 
-Pendant Lifelog: continuous on-device BLE audio capture for the Limitless Pendant.
+Continuous on-device BLE audio capture for the Limitless Pendant (M0/M1 test
+harness — see `../CLAUDE.md` for scope and `../docs/` for the protocol and
+design decisions).
 
-## Getting Started
+## Build without Android Studio (GitHub Actions)
 
-This project is a starting point for a Flutter application.
+Every push to `main` that touches `app/` builds two APKs in the cloud
+(`.github/workflows/android.yml`): it runs `flutter analyze` and `flutter test`
+first, and only produces APKs if both pass.
 
-A few resources to get you started if this is your first Flutter project:
+| APK | Use it for |
+|---|---|
+| `pendalt-<sha>-debug.apk` | M0 / protocol debugging. Lets `adb run-as` read the app's files. |
+| `pendalt-<sha>-release.apk` | Long screen-off / battery runs (M1). Faster and smaller. |
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+Both are signed with the same stable key, so you can install either one over the other.
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+**Download on the phone:** github.com → the repo → **Actions** → the latest
+green "Android APK" run → **Artifacts** → `pendalt-debug-…`. You need to be
+logged in to GitHub. The artifact is a `.zip`: open it in the Files app,
+extract it, then tap the `.apk`. Allow "install unknown apps" for your
+browser/Files app when asked. To rebuild without pushing, use **Run workflow**
+on the Actions tab.
+
+### One-time: stable signing key (repository secrets)
+
+Without these secrets each build gets a throwaway key, and Android then refuses
+to install it over the previous build. Uninstalling first would **delete the
+recordings stored in the app**. Add 4 secrets under GitHub → Settings →
+Secrets and variables → Actions → *New repository secret*:
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_BASE64` | the PKCS#12 keystore, base64-encoded on one line |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore password |
+| `ANDROID_KEY_ALIAS` | key alias (`pendalt`) |
+| `ANDROID_KEY_PASSWORD` | key password (same as keystore password for PKCS#12) |
+
+To make a new key yourself (needs a JDK for `keytool`):
+
+```bash
+keytool -genkeypair -storetype PKCS12 -keystore pendalt-signing.p12 -alias pendalt \
+  -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Pendalt Lifelog"
+base64 -w0 pendalt-signing.p12   # -> ANDROID_KEYSTORE_BASE64
+```
+
+Keep a backup of the keystore and password. Never commit it.
+
+## Logs from the phone (no Android Studio)
+
+Install only Android **platform-tools** (a small zip containing `adb`), enable
+USB debugging (or *Wireless debugging* on Android 11+), then:
+
+```bash
+adb install -r pendalt-<sha>-debug.apk
+adb logcat -s flutter        # the app's BLE/recording log (works in release too)
+adb logcat | grep -iE "ble|gatt|bluetooth"   # native GATT errors
+# Pull a recorded session (debug APK only):
+adb exec-out run-as com.pendalt.pendant_lifelog tar c app_flutter/sessions > sessions.tar
+```
+
+## Local build (optional; still no Android Studio)
+
+Flutter SDK 3.44.2 + JDK 17 + Android command-line tools (`sdkmanager`), then
+`flutter doctor --android-licenses` and, from `app/`:
+
+```bash
+flutter pub get
+flutter test
+flutter run            # phone over USB/wireless: live logs + hot reload
+flutter build apk --debug
+```
+
+Set `PENDALT_KEYSTORE`, `PENDALT_KEYSTORE_PASSWORD`, `PENDALT_KEY_ALIAS` and
+`PENDALT_KEY_PASSWORD` to sign local builds with the same stable key as CI.
