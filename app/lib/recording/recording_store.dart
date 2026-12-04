@@ -102,14 +102,25 @@ class RecordingStore {
     // on its own so only that one line is unusable.
     final needsNewline = await _endsWithoutNewline(indexFile);
 
-    _audio = await File(session.audioPath).open(mode: FileMode.append);
-    _index = await indexFile.open(mode: FileMode.append);
-    _byteOffset = await _audio!.length();
-    _frameCount = 0;
-    if (needsNewline) {
-      Logger.warning('RecordingStore: index of $sid ended mid-line (earlier crash); starting a new line');
-      await _index!.writeString('\n');
+    RandomAccessFile? audio;
+    RandomAccessFile? index;
+    try {
+      audio = await File(session.audioPath).open(mode: FileMode.append);
+      index = await indexFile.open(mode: FileMode.append);
+      _byteOffset = await audio.length();
+      if (needsNewline) {
+        Logger.warning('RecordingStore: index of $sid ended mid-line (earlier crash); starting a new line');
+        await index.writeString('\n');
+      }
+    } catch (e) {
+      Logger.error('RecordingStore: cannot open session $sid: $e');
+      await audio?.close();
+      await index?.close();
+      rethrow;
     }
+    _audio = audio;
+    _index = index;
+    _frameCount = 0;
     _session = session;
     _syncTimer = Timer.periodic(syncInterval, (_) => _syncQuietly());
     Logger.info('RecordingStore: session $sid open, audio.bin at $_byteOffset bytes'
