@@ -1,20 +1,35 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:just_audio/just_audio.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../ble/ble_constants.dart';
+import '../ble/ble_logging.dart';
 import '../ble/ble_types.dart';
-import '../recording/conversation_segmenter.dart';
+import '../build_info.dart';
 import '../recording/foreground_service.dart';
-import '../recording/frame_stitcher.dart';
 import '../recording/recording_controller.dart';
 import '../recording/recording_store.dart';
+import '../recording/session_exporter.dart';
+
+/// Export work runs off the UI isolate; a top-level function so the closure
+/// captures only these (sendable) arguments.
+Future<ExportReport> _exportInBackground(RecordingSession session, String outputPath, Duration? last) =>
+    Isolate.run(() => SessionExporter.export(session, outputPath: outputPath, last: last));
+
+const TextStyle _mono = TextStyle(fontFamily: 'monospace', fontSize: 12);
 
 /// M0/M1 test harness (NOT the product UI): scan, connect, watch the
-/// bytes/frames counters climb, pull backlog, and verify the stored audio
-/// stitches into one continuous timeline.
+/// bytes/frames counters climb, pull backlog, then export the stored session
+/// as a playable .ogg with a continuity report — and share recordings and
+/// logs straight from the phone (no adb).
 class DebugScreen extends StatefulWidget {
   const DebugScreen({super.key});
 
@@ -27,6 +42,7 @@ class _DebugScreenState extends State<DebugScreen> {
   final List<ScanResult> _results = [];
   StreamSubscription<List<ScanResult>>? _scanSub;
   bool _scanning = false;
+  bool _exporting = false;
 
   @override
   void dispose() {
@@ -85,33 +101,150 @@ class _DebugScreenState extends State<DebugScreen> {
     await ForegroundServiceController.stop();
   }
 
-  Future<void> _verifyStoredAudio() async {
-    final session = _controller.session;
+  // ---- M1 playback test: export → report → play / share ----
+
+  Future<void> _exportAndCheck() async {
+    final docs = await getApplicationDocumentsDirectory();
+    final session = _controller.session ?? await RecordingStore.latestSession(docs);
     if (session == null) {
-      _snack('No session yet');
+      _snack('Nothing recorded yet');
       return;
     }
-    final frames = await RecordingStore.loadFrames(session);
-    final timeline = FrameStitcher.stitch(frames);
-    final segments =
-        const ConversationSegmenter(silenceGap: Duration(seconds: 30)).segment(timeline);
-    final spanMs = timeline.isEmpty
-        ? 0
-        : timeline.last.timestampMs - timeline.first.timestampMs;
     if (!mounted) return;
+    final choice = await showDialog<(String, Duration?)>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text('Export ${session.id}'),
+        children: [
+          for (final c in const <(String, String, Duration?)>[
+            ('Last 10 minutes', 'last10m', Duration(minutes: 10)),
+            ('Last hour', 'last60m', Duration(hours: 1)),
+            ('Whole session (slow for a long day)', 'full', null),
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, (c.$2, c.$3)),
+              child: Text(c.$1),
+            ),
+        ],
+      ),
+    );
+    if (choice == null) return;
+
+    final out = p.join(docs.path, 'exports', '${session.id}-${choice.$1}.ogg');
+    setState(() => _exporting = true);
+    try {
+      final report = await _exportInBackground(session, out, choice.$2);
+      Logger.info('Export & check:\n${report.summary()}');
+      if (mounted) _showReport(report);
+    } catch (e, st) {
+      Logger.error('Export of ${session.id} failed: $e\n$st');
+      _snack('Export failed: $e');
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  void _showReport(ExportReport report) {
     showDialog<void>(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Stored audio (stitch round-trip)'),
-        content: Text(
-          'stored frames: ${frames.length}\n'
-          'unique (stitched): ${timeline.length}\n'
-          'conversations: ${segments.length}\n'
-          'timeline span: ${(spanMs / 1000).toStringAsFixed(1)} s\n\n'
-          'Decode-to-WAV playback is added at the M1 Opus step; this confirms '
-          'the lossless round-trip + continuity.',
+      builder: (ctx) => AlertDialog(
+        title: Text(report.isIntact ? 'Export: intact' : 'Export: check report'),
+        content: SingleChildScrollView(child: SelectableText(report.summary(), style: _mono)),
+        actions: [
+          TextButton(
+            onPressed: () => _share([report.outputPath], 'audio/ogg', report.summary()),
+            child: const Text('Share'),
+          ),
+          TextButton(
+            onPressed: report.stats.frames == 0
+                ? null
+                : () {
+                    Navigator.pop(ctx);
+                    _play(report.outputPath);
+                  },
+            child: const Text('Play'),
+          ),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  void _play(String path) {
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (_) => _PlayerSheet(path: path),
+    );
+  }
+
+  Future<void> _share(List<String> paths, String mimeType, [String? text]) async {
+    try {
+      await SharePlus.instance.share(ShareParams(
+        files: [for (final path in paths) XFile(path, mimeType: mimeType)],
+        text: text,
+      ));
+    } catch (e, st) {
+      Logger.error('Share of $paths failed: $e\n$st');
+      _snack('Share failed: $e');
+    }
+  }
+
+  // ---- Logs and pendant storage (app-bar menu) ----
+
+  void _showRecentLog() {
+    final lines = CaptureLog.instance.recentLines();
+    final shown = lines.length > 300 ? lines.sublist(lines.length - 300) : lines;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Recent log (${shown.length} lines)'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: SingleChildScrollView(
+            reverse: true, // open at the newest line
+            child: SelectableText(shown.join('\n'), style: _mono),
+          ),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        actions: [
+          TextButton(onPressed: _shareLogs, child: const Text('Share log')),
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close')),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _shareLogs() async {
+    // Today's and yesterday's files: enough to cover an overnight test.
+    final files = CaptureLog.instance.logFiles().take(2).map((f) => f.path).toList();
+    if (files.isEmpty) {
+      _snack('No log file (see Recent log)');
+      return;
+    }
+    await _share(files, 'text/plain', 'Pendant Lifelog log, build $pendaltBuild');
+  }
+
+  Future<void> _showPendantStorage() async {
+    final status = await _controller.pendantStorageStatus();
+    if (!mounted) return;
+    if (status == null) {
+      _snack('No answer: connect to the pendant first');
+      return;
+    }
+    final total = status['total_capture_pages'];
+    final free = status['free_capture_pages'];
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Pendant storage'),
+        content: SelectableText(
+          [
+            for (final e in status.entries) '${e.key}: ${e.value}',
+            if (total != null && free != null) 'used pages: ${total - free}',
+          ].join('\n'),
+          style: _mono,
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('OK'))],
       ),
     );
   }
@@ -124,7 +257,23 @@ class _DebugScreenState extends State<DebugScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Pendant Lifelog — capture debug')),
+      appBar: AppBar(
+        title: const Text('Pendant Lifelog — capture debug'),
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(18),
+          child: Text('build $pendaltBuild', style: Theme.of(context).textTheme.labelSmall),
+        ),
+        actions: [
+          PopupMenuButton<VoidCallback>(
+            onSelected: (action) => action(),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: _showRecentLog, child: const Text('Recent log')),
+              PopupMenuItem(value: _shareLogs, child: const Text('Share log')),
+              PopupMenuItem(value: _showPendantStorage, child: const Text('Pendant storage')),
+            ],
+          ),
+        ],
+      ),
       body: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -173,10 +322,11 @@ class _DebugScreenState extends State<DebugScreen> {
             ),
             const SizedBox(height: 8),
             OutlinedButton.icon(
-              onPressed: _verifyStoredAudio,
+              onPressed: _exporting ? null : _exportAndCheck,
               icon: const Icon(Icons.fact_check),
-              label: const Text('Verify stored audio'),
+              label: Text(_exporting ? 'Exporting…' : 'Export & check'),
             ),
+            if (_exporting) const LinearProgressIndicator(),
             const Divider(height: 28),
             Text('Nearby devices', style: Theme.of(context).textTheme.titleMedium),
             Expanded(child: _deviceList()),
@@ -258,6 +408,107 @@ class _DebugScreenState extends State<DebugScreen> {
           trailing: FilledButton(onPressed: () => _connect(r.device), child: const Text('Connect')),
         );
       },
+    );
+  }
+}
+
+/// Plays an exported .ogg (Android decodes Ogg Opus natively) with a seek
+/// bar, to listen across reconnect points for clicks, jumps or repeats.
+class _PlayerSheet extends StatefulWidget {
+  final String path;
+  const _PlayerSheet({required this.path});
+
+  @override
+  State<_PlayerSheet> createState() => _PlayerSheetState();
+}
+
+class _PlayerSheetState extends State<_PlayerSheet> {
+  final AudioPlayer _player = AudioPlayer();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    try {
+      await _player.setFilePath(widget.path);
+      unawaited(_player.play().catchError((Object e, StackTrace st) {
+        Logger.error('Playback of ${widget.path} failed: $e\n$st');
+        if (mounted) setState(() => _error = '$e');
+      }));
+    } catch (e, st) {
+      Logger.error('Cannot open ${widget.path} for playback: $e\n$st');
+      if (mounted) setState(() => _error = '$e');
+    }
+  }
+
+  @override
+  void dispose() {
+    _player.dispose();
+    super.dispose();
+  }
+
+  static String _fmt(Duration d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    final h = d.inHours;
+    return '${h > 0 ? '$h:' : ''}${two(d.inMinutes % 60)}:${two(d.inSeconds % 60)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(File(widget.path).uri.pathSegments.last, style: Theme.of(context).textTheme.titleSmall),
+          if (_error != null)
+            Text('Playback error: $_error', style: const TextStyle(color: Colors.red))
+          else
+            StreamBuilder<Duration?>(
+              stream: _player.durationStream,
+              builder: (_, durSnap) {
+                final total = durSnap.data ?? Duration.zero;
+                return StreamBuilder<Duration>(
+                  stream: _player.positionStream,
+                  builder: (_, posSnap) {
+                    final pos = posSnap.data ?? Duration.zero;
+                    final max = total.inMilliseconds.toDouble();
+                    return Column(
+                      children: [
+                        Slider(
+                          max: max > 0 ? max : 1,
+                          value: pos.inMilliseconds.clamp(0, max > 0 ? max : 1).toDouble(),
+                          onChanged: max > 0 ? (v) => _player.seek(Duration(milliseconds: v.round())) : null,
+                        ),
+                        Row(
+                          children: [
+                            Text('${_fmt(pos)} / ${_fmt(total)}', style: _mono),
+                            const Spacer(),
+                            StreamBuilder<PlayerState>(
+                              stream: _player.playerStateStream,
+                              builder: (_, st) {
+                                final playing = st.data?.playing ?? false;
+                                return IconButton.filled(
+                                  icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                                  onPressed: () => playing ? _player.pause() : _player.play(),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
+        ],
+      ),
     );
   }
 }

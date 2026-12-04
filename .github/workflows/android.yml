@@ -45,6 +45,16 @@ jobs:
       - name: Analyze
         run: flutter analyze
 
+      # The export tests decode our .ogg files with ffmpeg and compare them to
+      # libopus' own output; without ffmpeg those two tests are skipped.
+      - name: ffmpeg (for the audio decode tests)
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -1
+
       - name: Unit tests
         run: flutter test
 
@@ -68,9 +78,10 @@ jobs:
           PENDALT_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           PENDALT_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          flutter build apk --debug
-          flutter build apk --release
           short_sha="${GITHUB_SHA::7}"
+          # The build id appears in the app bar and at the top of every log.
+          flutter build apk --debug --dart-define=PENDALT_BUILD="${short_sha}"
+          flutter build apk --release --dart-define=PENDALT_BUILD="${short_sha}"
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-debug.apk "dist/pendalt-${short_sha}-debug.apk"
           cp build/app/outputs/flutter-apk/app-release.apk "dist/pendalt-${short_sha}-release.apk"

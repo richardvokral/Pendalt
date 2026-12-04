@@ -77,11 +77,53 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   recordings. Without the secrets the build still works, with a throwaway key
   and a warning.
 
+## M1 recording + playback test (2026-12)
+
+- **One recording per local day** (`sessions/<yyyy-MM-dd>/`). Reconnects, app
+  restarts and repeated Connect taps all reopen and append to the same
+  `audio.bin`; nothing is ever split per connection. Conversations are cut
+  later, over the merged timeline, by `ConversationSegmenter`.
+- **Crash-safe writes.** Each frame goes straight to the OS (unbuffered
+  `RandomAccessFile`), audio before its index line, so a crash can't leave an
+  index line pointing at missing audio. `fsync` every 10 s and on close. On
+  reopen, an index cut mid-line gets a newline so only that one line is lost.
+  The reader skips and counts unusable lines and reports audio bytes with no
+  index line. A failed write reaches that frame's caller (logged, shown as
+  `WRITE ERROR` status) and does not block later frames (`SerialQueue`).
+- **Playback test = Ogg Opus muxing, not decode→WAV.** CLAUDE.md suggested
+  decoding with a Dart Opus package. Instead the stored packets are wrapped
+  byte-for-byte into a standard `.ogg` (RFC 7845, pure Dart, ~150 lines):
+  no native decoder dependency, an exact copy of what was captured, and Android
+  plays Ogg Opus natively (`just_audio`). Decoding to PCM still happens, in the
+  player. The same files will suit Soniox later. CI proves it end-to-end: the
+  export of a recording split by a reconnect decodes (ffmpeg/libopus)
+  sample-identical to the original stream. Pre-skip is 0 because the pendant's
+  encoder delay is unknown (a few ms of warm-up are audible at most).
+- **Gaps are reported, not filled.** A stretch with no audio (pendant off, out
+  of range with no backlog) is skipped in the `.ogg` and listed in the report,
+  rather than padded with hours of silence.
+- **Continuity report** (`ContinuityStats`): gaps > 1 s; "unaccounted" = audio
+  duration − (time span − gaps), ≈ 0 when intact, negative for dropped frames;
+  backlog frames that fall inside live coverage (live merged across ≤ 250 ms
+  BLE bursts); invalid Opus packets; damaged index lines; unindexed bytes.
+- **Exports are windowed** (last 10 min / last hour / whole day). Only that
+  window's frames are read, in coalesced ranges, and the export runs in a
+  background isolate.
+- **In-app log** (`CaptureLog`): the logger also writes the newest 1000 lines
+  to memory and to `logs/capture-<day>.log` (synchronous writes, so the lines
+  before a crash survive). Kept 7 days. Past 50 MB a day, only warnings and
+  errors are written. Uncaught Flutter and async errors are logged. Every log
+  starts with the build id (`--dart-define=PENDALT_BUILD=<sha>` from CI).
+- ⚠️ **Index size.** `index.jsonl` is ~85 bytes per 20 ms frame, likely more
+  than the Opus audio itself. Fine for M1. Before months of daily use, move it
+  to a compact binary or SQLite index (CLAUDE.md's plan).
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
   flutter_foreground_task 9.2.2, permission_handler 12.0.3, logger 2.7.0,
-  path_provider 2.1.6. Flutter 3.44.2 / Dart 3.12.2.
+  path_provider 2.1.6, just_audio 0.10.6 (MIT; playback test), share_plus 13.3.1
+  (BSD-3; share exports and logs). Flutter 3.44.2 / Dart 3.12.2.
 - Android: `minSdk 26`, `compileSdk 36` (required by flutter_blue_plus_android and shared_preferences_android), `targetSdk 35`.
 - ⚠️ Flutter warns that `flutter_foreground_task` 9.2.2 still applies the Kotlin
   Gradle Plugin, and that future Flutter versions will refuse to build such
@@ -90,9 +132,10 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 
 ## Verification status
 
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (stitcher,
-  segmenter, frame factory incl. multi-page backlog, store round-trip, reconnect
-  backoff, release-mode logging). The whole app compiles.
-- ⛔ Device-dependent (must run on a real phone — BLE can't run in CI/emulator):
-  M0 (connect→handshake→bytes-to-file) and M1 (screen-off survival, reconnect
-  backlog merge, playback continuity).
+- ✅ In-container: `flutter analyze` clean; `flutter test` green (80 tests):
+  stitcher, segmenter, frame factory (multi-page backlog), store (resume,
+  crash-damaged index, concurrent appends), Ogg writer (CRC, lacing,
+  round-trip), exporter + continuity report, ffmpeg decode equality, reconnect
+  backoff, release-mode logging, log file. The release APK builds.
+- ⛔ Device-dependent (real phone; BLE can't run in CI/emulator): M0 and M1 —
+  follow `docs/device-testing.md`.

@@ -58,7 +58,11 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
 
 - Codec: **Opus**, reported as `opusFS320` → 16 kHz, mono, **20 ms frames (50 fps)**.
 - Capture is **lossless**: raw Opus packets are stored exactly as received; no
-  decode at capture time. (Decode→WAV is an M1 playback-test concern.)
+  decode at capture time. For playback they are muxed byte-for-byte into a
+  standard Ogg Opus file (`session_exporter.dart`); the phone's decoder plays it.
+- Each packet's duration comes from its TOC byte (RFC 6716 §3.1,
+  `opus_packet.dart`): the TOC bytes Omi lists are CELT/Hybrid configurations of
+  20 ms (`0xb8 0x78 0xf8`) and 10 ms (`0xb0 0x70 0xf0`).
 - On the wire: RX notifications are protobuf-wrapped and **fragmented**
   (`index`/`seq`/`num_frags`); fragments are reassembled per index, then Opus
   frames are extracted. Valid Opus TOC bytes observed: `0xb8 0x78 0xf8 0xb0 0x70 0xf0`.
@@ -72,8 +76,9 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
   — this is the key we stitch by — plus session/recording start/stop markers
   (`did_start_session`/`did_stop_session` in `0x62`; `did_start_recording`/
   `did_stop_recording` in `0x12` sub-fields).
-- Our app assigns each backlog frame `timestamp = pageTimestamp + i × 20 ms` and
-  merges live + backlog into one timeline by timestamp
+- Our app assigns each backlog frame `timestamp = pageTimestamp + duration of
+  the packets before it in the page` (from each packet's TOC byte; 20 ms if
+  unparseable) and merges live + backlog into one timeline by timestamp
   (`app/lib/recording/frame_stitcher.dart`). Reconnect never starts a new
   conversation. A page timestamp below 2020-01-01 (the pendant sends `0` when a
   page has none — same threshold as Omi) is treated as missing: the page is
@@ -122,6 +127,8 @@ open question 1 (ACK) is answered on-device.
    flash-page parser, so they may carry a page timestamp: check on-device whether
    live audio can use the pendant's clock and a page-based id, which would make
    live/backlog overlap dedupe automatically.
+   **Measured by:** "Backlog duplicating live audio" in the Export & check report
+   (`ContinuityStats.backlogInsideLive`).
 3. ⚠️ **Bonding flow.** Confirm the pendant pairs cleanly via `createBond()` and
    that RX notify only works post-bond.
 4. ⚠️ **Keepalive.** `onNetworkSocketReconnected()` re-sends enable-data-stream;

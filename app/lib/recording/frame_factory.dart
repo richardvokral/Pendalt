@@ -2,10 +2,7 @@ import 'dart:typed_data';
 
 import '../ble/ble_logging.dart';
 import 'audio_frame.dart';
-
-/// opusFS320 = Opus @16 kHz, 20 ms frames (50 fps). Used to assign per-frame
-/// timestamps within a backlog flash page.
-const int kOpusFrameMs = 20;
+import 'opus_packet.dart';
 
 /// Flash-page timestamps below this (2020-01-01 UTC) are treated as missing —
 /// the same validity threshold Omi's LimitlessDeviceConnection uses. The
@@ -44,8 +41,10 @@ class FrameFactory {
   /// Frames of one backlog flash page, as emitted by
   /// `LimitlessDeviceConnection.getFlashPageStream()`.
   ///
-  /// * Timestamp: page timestamp + i × 20 ms. A missing/invalid page timestamp
-  ///   falls back to [receivedAtMs] (logged) instead of landing in 1970.
+  /// * Timestamp: page timestamp + the duration of the packets before it in
+  ///   the page (from each packet's Opus TOC byte; 20 ms if unparseable). A
+  ///   missing/invalid page timestamp falls back to [receivedAtMs] (logged)
+  ///   instead of landing in 1970.
   /// * Identity: every identifier the pendant sent for the page (storage
   ///   session, seq, index, raw timestamp) + the frame's position in the page.
   ///   A re-delivered page reproduces the same ids (deduped); two different
@@ -72,16 +71,19 @@ class FrameFactory {
     final baseTs = validTs ? rawTs : receivedAtMs;
     final pageKey = 'B${session ?? '-'}:${seq ?? '-'}:${index ?? '-'}:${rawTs ?? '-'}';
 
-    return [
-      for (var i = 0; i < frames.length; i++)
-        AudioFrame(
-          timestampMs: baseTs + i * kOpusFrameMs,
-          bytes: Uint8List.fromList(frames[i]),
-          source: FrameSource.backlog,
-          id: '$pageKey:$i',
-          sessionId: session,
-          sequence: i,
-        ),
-    ];
+    final out = <AudioFrame>[];
+    var samples = 0; // 48 kHz samples before frame i (exact for 2.5 ms frames)
+    for (var i = 0; i < frames.length; i++) {
+      out.add(AudioFrame(
+        timestampMs: baseTs + opusSamplesToMs(samples),
+        bytes: Uint8List.fromList(frames[i]),
+        source: FrameSource.backlog,
+        id: '$pageKey:$i',
+        sessionId: session,
+        sequence: i,
+      ));
+      samples += opusPacketSamples(frames[i]) ?? opusSamplesPer20ms;
+    }
+    return out;
   }
 }

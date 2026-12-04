@@ -148,7 +148,8 @@ lib/
 └── main.dart
 docs/
 ├── ble-protocol.md # write the discovered UUIDs / handshake / codec / backlog mechanics here
-└── decisions.md    # short log of non-obvious choices
+├── decisions.md    # short log of non-obvious choices
+└── device-testing.md # M0/M1 on-phone test checklist (export/play/share, no adb)
 ```
 
 A minimal **debug screen** (connection state, battery, bytes-received counter, start/stop, "play last session") is allowed in M0–M1 — it's a test harness, not the product UI.

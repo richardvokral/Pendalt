@@ -137,6 +137,17 @@ class RecordingController {
         'max page index ${drained['max_index']} (not ACKed yet: open question 1)');
   }
 
+  /// The pendant's flash storage (oldest/newest page, free/total pages,
+  /// current storage session), or null if not connected / no answer. Shows
+  /// whether a backlog is waiting before pulling it.
+  Future<Map<String, int>?> pendantStorageStatus() async {
+    final conn = _conn;
+    if (conn == null) return null;
+    final status = await conn.getStorageStatus();
+    Logger.info('RecordingController: pendant storage status $status');
+    return status;
+  }
+
   /// M1: pull the pendant's offloaded backlog (flash pages) over BLE.
   Future<void> startBacklogSync() async {
     backlogSyncing.value = true;

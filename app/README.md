@@ -48,7 +48,17 @@ base64 -w0 pendalt-signing.p12   # -> ANDROID_KEYSTORE_BASE64
 
 Keep a backup of the keystore and password. Never commit it.
 
-## Logs from the phone (no Android Studio)
+## Recordings and logs from the phone (no adb)
+
+The debug screen has it all; step-by-step tests in `docs/device-testing.md`:
+
+- **Export & check** writes a playable `.ogg` of the last 10 min / hour / day,
+  shows the continuity report, and can **Play** or **Share** it (e.g. to Google
+  Drive).
+- **⋮ → Recent log / Share log** shows or shares the app's log file.
+- **⋮ → Pendant storage** shows how many flash pages the pendant holds.
+
+## Logs over USB (optional, platform-tools only)
 
 Install only Android **platform-tools** (a small zip containing `adb`), enable
 USB debugging (or *Wireless debugging* on Android 11+), then:
@@ -58,7 +68,7 @@ adb install -r pendalt-<sha>-debug.apk
 adb logcat -s flutter        # the app's BLE/recording log (works in release too)
 adb logcat | grep -iE "ble|gatt|bluetooth"   # native GATT errors
 # Pull a recorded session (debug APK only):
-adb exec-out run-as com.pendalt.pendant_lifelog tar c app_flutter/sessions > sessions.tar
+adb exec-out run-as com.pendalt.pendant_lifelog tar c app_flutter/sessions app_flutter/logs > pendalt.tar
 ```
 
 ## Local build (optional; still no Android Studio)
