@@ -1,21 +1,24 @@
 # Speech recognition plan (after M1)
 
-> **Status: plan only.** Nothing here is built. CLAUDE.md keeps the focus on
-> M0→M1 (capture). This picks up once M1 is signed off on the device.
+> **Status: partly built (M2).** `web/` (Next.js on Vercel + Neon Postgres) has
+> the switchable providers and an admin with a playground: upload a file,
+> transcribe it, summarize it, compare models. See `web/README.md`.
+> **Not built yet:** phone upload, object storage, background processing,
+> chunking on the phone, conversation splitting.
 > Prices and model names were checked against the vendors' docs on 2026-12-05;
-> check them again before building.
+> check them again before relying on them.
 
 ## Summary
 
 | Job | Choice | Why |
 |---|---|---|
 | Find speech | On the phone, free: timeline gaps, then voice detection if needed | Never pay for or transcribe silence |
-| Transcribe | **OpenAI `gpt-transcribe`** (key already set up); Soniox as the alternative | Accepts our Ogg Opus as-is; $0.27 per audio hour |
-| Split / title / summarize | **Claude** (Haiku 5.5 per conversation, Sonnet 5.5 or Opus 5.5 per day) | Claude takes no audio, but is strong on Czech text |
+| Transcribe | **Switchable** (built): OpenAI `gpt-transcribe` (default), Soniox | OpenAI accepts our Ogg Opus as-is, $0.27 per audio hour. Soniox for speaker labels |
+| Split / title / summarize | **Switchable** (built): OpenAI (default, `gpt-6.2-sol`) or Claude (Haiku/Sonnet/Opus 5.5) | Chosen on the admin's Models page; compare in the playground |
 | Audio files | **Neon Object Storage** (instead of R2) | Same project as the database; uploads can trigger a function |
 | Text + metadata | **Neon Postgres** | Already the user's stack |
-| Background work | **Neon Functions** (instead of Railway) | Long-running, started by uploads |
-| Web UI (later) | Vercel | Reads Neon |
+| Background work | Not decided: **Neon Functions** (started by uploads) or Vercel | Long-running; today transcription runs inside the request (playground only) |
+| Web | **Vercel** (built: admin) | Next.js + Drizzle on Neon |
 
 ## Transcription
 
@@ -24,8 +27,11 @@ current models support text and image input, text output"). Claude is used
 after transcription.
 
 **OpenAI: use only `gpt-transcribe`.** `whisper-1`, `gpt-4o-transcribe`,
-`gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize` are deprecated and shut
-down on **2027-02-26**. Don't build on them.
+`gpt-4o-mini-transcribe` and `gpt-4o-transcribe-diarize` are deprecated
+(2026-08-26) and shut down on **2027-02-26**. Don't build on them. OpenAI gave
+no reason for dropping the speaker-labelling (`-diarize`) model and has no
+replacement or date for one; its support said so in public. `gpt-transcribe`
+returns only text and the detected languages. **For "who said what", use Soniox.**
 
 | | OpenAI `gpt-transcribe` | Soniox (async) |
 |---|---|---|

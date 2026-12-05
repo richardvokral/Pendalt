@@ -1,0 +1,52 @@
+# Checks the web backend (web/): lint, types, tests, migrations in sync, build.
+# Deploys are done by Vercel itself (see web/README.md), not by this workflow.
+name: Web
+
+on:
+  push:
+    branches: [main]
+    paths: ['web/**', '.github/workflows/web.yml']
+  pull_request:
+    paths: ['web/**', '.github/workflows/web.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+
+      - name: Migrations match the schema
+        run: |
+          npm run db:generate
+          git status --porcelain -- drizzle src/db/migrations.generated.ts
+          if [ -n "$(git status --porcelain -- drizzle src/db/migrations.generated.ts)" ]; then
+            echo "::error::src/db/schema.ts changed without a migration. Run 'npm run db:generate' in web/ and commit drizzle/ and src/db/migrations.generated.ts."
+            exit 1
+          fi
+
+      - run: npm run build

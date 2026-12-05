@@ -201,6 +201,43 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   means changing the order of the mode switch, so first the log has to show
   that it happens.
 
+## M2: web backend (2026-12-05)
+
+The user asked for the online part ahead of the M1 device sign-off. It is a
+separate project in `web/` and changes nothing on the capture path.
+
+- **Vercel + Neon Postgres + Drizzle.** Neon's HTTP driver: one HTTPS request
+  per query and no connection pool to manage on Vercel. Tests run the same
+  Drizzle code on PGlite (Postgres in memory), so they need no database.
+- **Three env vars:** `DATABASE_URL`, `ADMIN_PASSWORD` and `APP_SECRET`.
+  API keys are stored **in the database**, encrypted with AES-256-GCM. The
+  encryption key comes from `APP_SECRET` (HKDF), and the user and provider are
+  bound in as AAD. The admin can change keys without a redeploy. The cost:
+  changing `APP_SECRET` makes the stored keys unreadable, and the admin says so.
+- **Migrations are applied from the admin**, not at build time. A build doesn't
+  write to the production database, and a failed migration shows up on the page
+  instead of failing the deploy. They are bundled into the code
+  (`migrations.generated.ts`) so a serverless function needn't read files. They
+  use drizzle's own `__drizzle_migrations` table and hash, so `drizzle-kit
+  migrate` gives the same result. Each migration and its record run in one
+  transaction (Neon HTTP batch), so a failure leaves nothing half-applied.
+- **One user now, more later.** Login is one password, and the session cookie
+  holds a subject: `owner` today, a user id later. Every table has `user_id`.
+  The owner row is created on first use, and a partial unique index allows
+  only one. More users means a new login form, not a data migration.
+- **Switchable models.** Transcription and summary providers sit behind small
+  interfaces (`src/providers/`). The choice and model name live in
+  `user_settings` and are changed on the Models page. Model names are free
+  text, so a new model needs no deploy. Every summary is stored with its
+  provider, model and instructions, so models can be compared on one
+  transcript. Defaults: OpenAI `gpt-transcribe` and OpenAI `gpt-6.2-sol`
+  (the user starts with OpenAI). Soniox is the choice for speaker labels.
+- **Device tokens for the phone** (`pdt_…`, only the SHA-256 is stored, revocable).
+  Only `GET /api/v1/ping` uses them so far. Upload comes next.
+- **Not built:** phone upload, object storage (Neon Object Storage per
+  asr-plan.md), background processing. Today transcription runs inside the
+  admin request (≤ 4.3 MB because Vercel's body limit is 4.5 MB, ≤ 300 s).
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,

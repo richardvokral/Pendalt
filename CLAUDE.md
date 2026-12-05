@@ -4,18 +4,27 @@
 
 ---
 
-## ⛔ CURRENT FOCUS: M0 → M1 ONLY
+## ⛔ CURRENT FOCUS: M1 device sign-off + M2 web backend
 
-We are building **BLE capture + on-device continuous recording**. Nothing else.
+M0 is done on the real pendant. M1 is built and waits on the on-phone checks
+(`docs/device-testing.md`). By the user's request (2026-12-05), **M2** started:
+the online part in `web/` (Next.js on Vercel + Neon Postgres via Drizzle).
 
-- **Do NOT** build UI screens, navigation, or theming yet.
-- **Do NOT** build the backend, upload client, Soniox, or Claude integration yet.
-- If a request or your own plan drifts toward UI/backend, **stop and refocus on capture.**
+- **Flutter app:** still capture only. No product UI, navigation or theming. The
+  app makes **no backend calls** until the upload client is the task at hand.
+- **web/:** admin (migrations, API keys, model choice, playground, device tokens)
+  and switchable providers: transcription (OpenAI `gpt-transcribe`, Soniox),
+  summary (OpenAI, Anthropic). Keep env vars to the three in `web/README.md`;
+  API keys live encrypted in the database, not in env vars.
+- **One user now, never block more:** every table has `user_id`, and all queries
+  are scoped by it.
+- Not yet: phone upload, object storage, background processing, product UI.
 
 | Phase | Done when |
 |---|---|
-| **M0** | App connects to the pendant, runs the init handshake, subscribes to the audio characteristic, and writes received audio bytes to a file on the device. Codec identified. |
+| **M0** ✅ | App connects to the pendant, runs the init handshake, subscribes to the audio characteristic, and writes received audio bytes to a file on the device. Codec identified. |
 | **M1** | Continuous, timestamped recording that merges live audio **and** post-reconnect backlog into one timeline. Foreground service keeps it alive with the screen off. A playback test confirms audio is intact and **not fragmented**. |
+| **M2** | Web backend on Vercel + Neon: admin, switchable transcription/summary models, playground (built). Then phone upload → storage → background transcription. |
 
 If M0 reveals the audio is encrypted/unreadable or the handshake can't be reproduced → **stop and flag to the human.** The whole project gates on M0.
 
@@ -36,7 +45,7 @@ Revive a discontinued Limitless Pendant. Reuse **only** Omi's Bluetooth layer to
 5. **Serialize BLE operations.** Android GATT does one operation at a time. Never issue concurrent reads/writes (see gotchas) — queue them.
 6. **Log everything on the BLE/recording path.** No empty `catch` blocks. Surface and log every error with context.
 7. **Verify against the real device, not assumptions.** When you learn the actual protocol, record it in `docs/ble-protocol.md`.
-8. **Stay in phase.** No backend calls, no UI polish, until M0–M1 are done.
+8. **Stay in phase.** The app makes no backend calls and gets no UI polish until that is the task at hand; the backend lives in `web/` (M2).
 
 ---
 
@@ -128,11 +137,16 @@ flutter run --release            # real device; BLE needs a physical phone
 flutter build apk --release
 adb logcat | grep -iE "ble|gatt|bluetooth"   # native BLE debugging
 flutter test                     # unit tests (stitching/segmentation logic)
+
+# web/ (backend)
+cd web && npm test && npm run lint && npm run typecheck
+cd web && npm run db:generate    # after changing src/db/schema.ts; commit drizzle/ + migrations.generated.ts
 ```
 
 No Android Studio needed: `.github/workflows/android.yml` runs analyze + tests and
 builds signed debug/release APKs on every push to `main` (download + signing
-setup: `app/README.md`).
+setup: `app/README.md`). `.github/workflows/web.yml` checks `web/` (lint, types,
+tests, migrations in sync, build); Vercel deploys it.
 
 ---
 
@@ -146,11 +160,12 @@ lib/
 ├── api/            # STUB this phase
 ├── ui/             # STUB this phase — a single debug screen is fine (status, byte counter, record toggle)
 └── main.dart
+web/                # M2: Next.js (Vercel) + Drizzle (Neon). Admin, providers, API. See web/README.md
 docs/
 ├── ble-protocol.md # write the discovered UUIDs / handshake / codec / backlog mechanics here
 ├── decisions.md    # short log of non-obvious choices
 ├── device-testing.md # M0/M1 on-phone test checklist (export/play/share, no adb)
-└── asr-plan.md     # LATER: transcription/summary/storage plan (not built)
+└── asr-plan.md     # transcription/summary/storage plan (providers + admin built in web/)
 ```
 
 A minimal **debug screen** (connection state, battery, bytes-received counter, start/stop, "play last session") is allowed in M0–M1 — it's a test harness, not the product UI.
