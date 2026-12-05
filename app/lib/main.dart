@@ -5,10 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'app_services.dart';
 import 'ble/ble_logging.dart';
 import 'build_info.dart';
 import 'recording/foreground_service.dart';
-import 'ui/debug_screen.dart';
+import 'ui/home_shell.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -36,11 +37,13 @@ Future<void> main() async {
       '${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
 
   ForegroundServiceController.init();
-  runApp(const PendantLifelogApp());
+  final services = await AppServices.create();
+  runApp(PendantLifelogApp(services: services));
 }
 
 class PendantLifelogApp extends StatelessWidget {
-  const PendantLifelogApp({super.key});
+  final AppServices services;
+  const PendantLifelogApp({super.key, required this.services});
 
   @override
   Widget build(BuildContext context) {
@@ -48,7 +51,7 @@ class PendantLifelogApp extends StatelessWidget {
       title: 'Pendant Lifelog',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true),
-      home: const DebugScreen(),
+      home: HomeShell(services: services),
     );
   }
 }

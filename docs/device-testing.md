@@ -1,4 +1,4 @@
-# On-phone test checklist (M0 → M1)
+# On-phone test checklist (M0 → M2)
 
 Everything here works on the phone alone: no adb, no Android Studio. Results
 come back as three things you can share from the app: the **report text**, the
@@ -8,7 +8,9 @@ come back as three things you can share from the app: the **report text**, the
 
 1. GitHub → **Actions** → latest green **Android APK** run → *Artifacts* →
    `pendalt-release-<sha>` (unzip → `.apk`). Details: `app/README.md`.
-2. The app bar shows `build <sha>`: check that it matches the run you downloaded.
+2. The **Pendant** tab's app bar shows `build <sha>`: check that it matches the
+   run you downloaded. The app opens on **Days** (or on **Pendant** while no
+   pendant is remembered yet).
 
 > ⚠️ Until the signing secrets are added to the repository (`app/README.md`),
 > every CI build has a different key, so Android makes you **uninstall** the old
@@ -17,7 +19,8 @@ come back as three things you can share from the app: the **report text**, the
 
 ## 1. M0: connect and capture
 
-1. **Scan**. The pendant appears with a teal icon and `• Limitless`. Tap **Connect**.
+1. **Pendant** tab → **Scan**. The pendant appears with a teal icon and
+   `• Limitless`. Tap **Connect**. The app remembers it ("Pendant" row).
    - Allow Bluetooth, notifications and "ignore battery optimization".
    - The first connect may show Android's pairing dialog: accept it.
 2. Expect within ~20 s:
@@ -106,6 +109,53 @@ it sends its backlog.
 3. Optional: leave it recording past midnight. "Session" switches to the new
    date by itself, and the log says `rolled over from <yesterday> to <today>`.
 
+## 5. M2: the remembered pendant
+
+1. After a successful Connect, swipe the app away and open it again. Without
+   tapping anything, the Pendant tab should show Link `connecting…`, then
+   `connected`, and Frames received climbing.
+2. Walk out of range (or switch the pendant off) **before** opening the app:
+   Link says `not reachable; trying again at hh:mm:ss`, every 30 s → 2 min.
+   Come back: it connects on the next try.
+3. **Disconnect** → Link `disconnected by you`, no retries. **Connect** brings
+   it back. (The next app start connects again: only Forget stops that.)
+4. ⋮ → **Forget pendant** → Pendant `none`, and the next start does not connect.
+
+## 6. M2: sync with the web
+
+Setup (once): web admin → **Devices** → create a token → **Copy** the
+connection code. In the app: **Settings → Add connection code** (it is
+prefilled if it is on the clipboard) → **Save**. Expect `Connected as "<name>"`.
+
+1. **Settings → Sync now.** The status goes `Reading recordings` →
+   `Uploading <day>` → `Fetching days` → `Up to date`. The first sync of a long
+   history takes several passes (4 min each, 15 s apart); the status says how
+   many hours are left.
+2. **Days tab**: every day with audio, by when it was *recorded* (the June
+   backlog shows as June days). Uploaded days show the server's status:
+   `Transcribing` → `Summarizing` → `Collecting` (today; the day summary is
+   written after midnight) → `Done`.
+3. Talk for a few minutes, wait ~5 minutes (a piece goes up once it is 3
+   minutes old; sync runs every 5), then pull down on Days. Today shows the new
+   conversation; open the day: conversation time, title, summary and the
+   transcript under "Transcript (n pieces)".
+4. **Same text as the web:** open the same day in the web admin (**Days**) and
+   compare the day summary and each conversation's title and summary. They
+   must be identical. (Clock times match while the phone's time zone is the
+   server's, Europe/Prague by default.)
+5. On today's day: **Summarize now** → after a minute or two (pull down) the
+   day summary appears without waiting for midnight.
+6. **Late backlog:** with auto-offload on, disconnect for 10 minutes while
+   talking, reconnect, let the backlog download finish (uploads wait for it),
+   then Sync now. The day should show that stretch transcribed once, not
+   twice, and the log lists only a few `uploaded … replaced 1` lines.
+7. **Offline:** flight mode → Sync now → `Sync failed; retrying later` with the
+   error under it. Back online → the next sync catches up.
+
+If something is off: ⋮ → **Share log** from the Pendant tab (lines starting
+`SyncService:` and `PendantLink:`), plus a screenshot of the Days screen and of
+the same day in the web admin.
+
 ## What to send back
 
 From the report dialog, **Share** sends the `.ogg` plus the report text. From
@@ -122,4 +172,7 @@ App-private storage (`/data/data/com.pendalt.pendant_lifelog/app_flutter/`):
 | `sessions/<yyyy-MM-dd>/index.jsonl` | One line per frame: offset, length, timestamp, source, id |
 | `exports/<day>-<window>.ogg` | Playable exports (safe to delete; re-export any time) |
 | `logs/capture-<yyyy-MM-dd>.log` | App log, kept 7 days |
-| `settings.json` | The auto-offload switch |
+| `settings.json` | Auto-offload switch, remembered pendant, server address + device token |
+| `sync/catalog.json` | Which days and hours have audio (rebuilt from the index files if deleted) |
+| `sync/state.json` | What has been uploaded (deleting it only means re-sending; the server skips what it has) |
+| `cloud/` | The server's days and summaries, cached for offline viewing |

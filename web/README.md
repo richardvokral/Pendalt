@@ -1,7 +1,7 @@
 # Pendalt web: backend and admin
 
-Next.js on **Vercel** with **Neon** Postgres, through Drizzle. This first version
-is an admin for one person. It covers four things:
+Next.js on **Vercel** with **Neon** Postgres, through Drizzle, for one person
+(more later). It covers:
 
 - **Database**: shows which migrations are applied and applies new ones with a button.
 - **API keys**: OpenAI, Anthropic and Soniox keys. They are stored encrypted in
@@ -10,9 +10,11 @@ is an admin for one person. It covers four things:
   can change them at any time.
 - **Playground**: upload an audio file, transcribe it, then summarize it with any
   model, to compare the providers.
-
-The phone does not upload anything yet. The **Devices** page already issues the
-tokens it will use.
+- **Phone sync**: the app uploads its recordings; the server transcribes them,
+  groups them into conversations and writes conversation and day summaries.
+  **Days** shows them here, and the app shows the same text.
+- **Storage**: where the phone's audio is kept (Neon Object Storage, or the
+  database until that is set up).
 
 ## Environment variables (3)
 
@@ -44,6 +46,11 @@ can no longer be read. Enter the keys again on the **API keys** page. Changing
       The defaults are OpenAI `gpt-transcribe` (Czech + English) and OpenAI `gpt-6.2-sol`.
    4. **Playground**: upload a short recording (`.ogg` from the app's
       *Export & check* works) and compare the results.
+   5. **Devices**: create a token for the phone and copy the **connection code**
+      (`https://<host>#pdt_…`). In the app: **Settings → Add connection code**,
+      paste, Save. The app checks it and starts uploading.
+   6. Optional, **Storage**: Neon Object Storage for the audio (below). Without
+      it the audio is kept in the database, which is fine to start with.
 
 Each push to `main` redeploys. When a push adds a migration, the Overview page
 lists it as pending until you click **Apply migrations**.
@@ -64,14 +71,54 @@ its name typed in, not a deploy. To add a **new provider**, write one file in
 `src/providers/transcription/` or `src/providers/summary/` and list it in
 `src/providers/registry.ts`.
 
+## Phone sync
+
+**What the phone does** (`app/lib/sync/`): it cuts its recordings into pieces of
+up to ~10 minutes at pauses, drops live audio that the pendant's backlog
+repeats, and uploads each piece once it is a few minutes old (newest day
+first, every 5 minutes while the app runs). Late backlog re-sends only the
+pieces around it.
+
+**Device API** (all `Authorization: Bearer pdt_…`):
+
+| Request | What |
+|---|---|
+| `GET /api/v1/ping` | Checks the token → `{ok, device}` |
+| `POST /api/v1/chunks?startMs&endMs&frames&audioMs` | Body: Ogg Opus (`audio/ogg`, ≤ 4 MB). → 201 `{id, status: "new", day, replaced}`, or 200 `exists` for audio the server already has. A chunk replaces every chunk whose times overlap it. |
+| `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, updatedAt, …}]}`, newest first |
+| `GET /api/v1/days/<yyyy-mm-dd>` | The day summary, conversations (summary + transcript pieces) and progress |
+| `POST /api/v1/days/<yyyy-mm-dd>/summarize` | Summarize the day now instead of after midnight → 202 |
+
+**Processing** runs after these requests return (Vercel `after()`, up to 300 s,
+one run per user at a time); what doesn't finish continues on the next
+request, and the app's sync every 5 minutes keeps it going. Order: transcribe
+new chunks in time order (each with the end of the previous transcript as
+context) → group the day into conversations (a pause of 10+ minutes starts a
+new one) → summarize conversations that ended → summarize the day after
+midnight in your time zone, or when asked. Failures retry with growing waits
+(5 tries); **Days → Retry failed** starts them over.
+
+**Settings** (Models page, "Days and conversations"): time zone (default
+Europe/Prague), the pause that splits conversations, and the instructions for
+conversation and day summaries. Changing the time zone or the pause rebuilds
+the days. Summaries use the summary provider and model chosen above.
+
+**Storage page**: Neon Console → your project → Object Storage → create a
+bucket and an access key, then enter the endpoint, region, bucket and key
+here. **Save** first writes, reads and deletes a test object, and only saves
+working settings. New audio then goes to the bucket; audio already in the
+database stays there and is still read from there.
+
 ## Limits of this version
 
 - **Upload size**: Vercel accepts request bodies up to 4.5 MB, so the playground
-  takes files up to 4.3 MB. That is roughly half an hour of the pendant's Opus
-  audio during continuous speech (≈ 2.5 kB/s), more if there are silences.
-  Longer files will need direct upload to object storage.
-- **Duration**: transcription runs inside the request (`maxDuration` 300 s). That
-  is fine for playground clips. Background processing comes with phone upload.
+  takes files up to 4.3 MB (roughly half an hour of the pendant's audio). The
+  phone's pieces are ~1.4 MB at most, so they never hit it.
+- **Duration**: playground transcription runs inside the request (`maxDuration`
+  300 s). Phone audio is processed in the background in pieces.
+- **No cron**: processing moves when the phone syncs (or someone opens Days and
+  clicks *Process now*). A day's summary is written at the first sync after
+  midnight.
 - **One user**: login is the single `ADMIN_PASSWORD`. Every table has a `user_id`
   and the session stores who is logged in, so adding more users later needs a
   login with a user name or email and a password hash (the `users` table already has
@@ -110,9 +157,10 @@ The tests make no network calls and need no keys or database. CI
 src/
 ├── app/
 │   ├── login/            # password form (server action)
-│   ├── admin/            # Overview, API keys, Models, Playground, Devices
-│   └── api/v1/ping       # device-token check for the phone (more endpoints later)
+│   ├── admin/            # Overview, API keys, Models, Days, Storage, Playground, Devices
+│   └── api/v1/           # device API: ping, chunks, days, days/[day], days/[day]/summarize
 ├── db/                   # Drizzle schema, Neon client, bundled migrations + migrator
-├── lib/                  # env, crypto, session, users, keys, settings, devices, records, pipeline
+├── lib/                  # env, crypto, session, users, keys, settings, devices, records, pipeline,
+│                         # chunks (upload), audio-store, processing, days (shared views), time
 └── providers/            # transcription/{openai,soniox}, summary/{openai,anthropic}, registry
 ```

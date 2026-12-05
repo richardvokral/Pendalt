@@ -14,7 +14,7 @@ import '../ble/ble_constants.dart';
 import '../ble/ble_logging.dart';
 import '../ble/ble_types.dart';
 import '../build_info.dart';
-import '../recording/foreground_service.dart';
+import '../recording/pendant_link.dart';
 import '../recording/recording_controller.dart';
 import '../recording/recording_store.dart';
 import '../recording/session_exporter.dart';
@@ -26,37 +26,33 @@ Future<ExportReport> _exportInBackground(RecordingSession session, String output
 
 const TextStyle _mono = TextStyle(fontFamily: 'monospace', fontSize: 12);
 
-/// M0/M1 test harness (NOT the product UI): scan, connect, watch the
-/// bytes/frames counters climb, pull backlog, then export the stored session
-/// as a playable .ogg with a continuity report — and share recordings and
-/// logs straight from the phone (no adb).
+/// The Pendant tab, still the M0/M1 test harness: pick the pendant (scan →
+/// connect remembers it), watch the bytes/frames counters climb, pull
+/// backlog, then export the stored session as a playable .ogg with a
+/// continuity report — and share recordings and logs straight from the
+/// phone (no adb). Recording keeps running when the tab is left: the
+/// controller belongs to the app, not to this screen.
 class DebugScreen extends StatefulWidget {
-  const DebugScreen({super.key});
+  final RecordingController controller;
+  final PendantLink pendant;
+  const DebugScreen({super.key, required this.controller, required this.pendant});
 
   @override
   State<DebugScreen> createState() => _DebugScreenState();
 }
 
 class _DebugScreenState extends State<DebugScreen> {
-  final RecordingController _controller = RecordingController();
+  RecordingController get _controller => widget.controller;
+  PendantLink get _pendant => widget.pendant;
   final List<ScanResult> _results = [];
   StreamSubscription<List<ScanResult>>? _scanSub;
   bool _scanning = false;
   bool _exporting = false;
 
   @override
-  void initState() {
-    super.initState();
-    _controller.init().catchError((Object e, StackTrace st) {
-      Logger.error('Loading settings failed: $e\n$st');
-    });
-  }
-
-  @override
   void dispose() {
     _scanSub?.cancel();
     FlutterBluePlus.stopScan();
-    _controller.disconnect();
     super.dispose();
   }
 
@@ -96,17 +92,35 @@ class _DebugScreenState extends State<DebugScreen> {
   Future<void> _connect(BluetoothDevice device) async {
     await FlutterBluePlus.stopScan();
     try {
-      await ForegroundServiceController.start();
-      await _controller.connect(device.remoteId.str);
-      _snack('Connected & capturing');
+      final name = device.platformName.isEmpty ? device.remoteId.str : device.platformName;
+      await _pendant.connectTo(device.remoteId.str, name);
+      _snack('Connected & capturing. This pendant is remembered.');
     } catch (e) {
       _snack('Connect failed: $e');
     }
   }
 
-  Future<void> _disconnect() async {
-    await _controller.disconnect();
-    await ForegroundServiceController.stop();
+  Future<void> _reconnect() async {
+    await _ensurePermissions();
+    await _pendant.reconnect();
+  }
+
+  Future<void> _disconnect() => _pendant.disconnect();
+
+  Future<void> _forget() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Forget this pendant?'),
+        content: Text('${_pendant.pendantName ?? 'The pendant'} is disconnected and no longer connected '
+            'automatically. Recordings stay on the phone.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Forget')),
+        ],
+      ),
+    );
+    if (ok == true) await _pendant.forget();
   }
 
   Future<void> _setAutoOffload(bool on) async {
@@ -290,7 +304,7 @@ class _DebugScreenState extends State<DebugScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Pendant Lifelog — capture debug'),
+        title: const Text('Pendant'),
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(18),
           child: Text('build $pendaltBuild', style: Theme.of(context).textTheme.labelSmall),
@@ -302,6 +316,7 @@ class _DebugScreenState extends State<DebugScreen> {
               PopupMenuItem(value: _showRecentLog, child: const Text('Recent log')),
               PopupMenuItem(value: _shareLogs, child: const Text('Share log')),
               PopupMenuItem(value: _showPendantStorage, child: const Text('Pendant storage')),
+              PopupMenuItem(value: _forget, child: const Text('Forget pendant')),
             ],
           ),
         ],
@@ -324,10 +339,21 @@ class _DebugScreenState extends State<DebugScreen> {
                 ),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _disconnect,
-                    icon: const Icon(Icons.link_off),
-                    label: const Text('Disconnect'),
+                  child: ValueListenableBuilder<PendantLinkState>(
+                    valueListenable: _pendant.state,
+                    builder: (_, state, _) => switch (state) {
+                      PendantLinkState.none => const OutlinedButton(onPressed: null, child: Text('No pendant yet')),
+                      PendantLinkState.off || PendantLinkState.noPermission => OutlinedButton.icon(
+                          onPressed: _reconnect,
+                          icon: const Icon(Icons.link),
+                          label: const Text('Connect'),
+                        ),
+                      _ => OutlinedButton.icon(
+                          onPressed: _disconnect,
+                          icon: const Icon(Icons.link_off),
+                          label: const Text('Disconnect'),
+                        ),
+                    },
                   ),
                 ),
               ],
@@ -385,6 +411,19 @@ class _DebugScreenState extends State<DebugScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            ValueListenableBuilder<PendantLinkState>(
+              valueListenable: _pendant.state,
+              builder: (_, state, _) => Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _kv('Pendant', _pendant.pendantId == null ? 'none — Scan, then Connect' : '${_pendant.pendantName} (${_pendant.pendantId})'),
+                  ValueListenableBuilder<DateTime?>(
+                    valueListenable: _pendant.nextAttempt,
+                    builder: (_, next, _) => _kv('Link', _linkText(state, next)),
+                  ),
+                ],
+              ),
+            ),
             ValueListenableBuilder<DeviceConnectionState>(
               valueListenable: _controller.connectionState,
               builder: (_, state, _) => _kv('Connection', state.name),
@@ -418,6 +457,18 @@ class _DebugScreenState extends State<DebugScreen> {
       ),
     );
   }
+
+  static String _linkText(PendantLinkState state, DateTime? next) => switch (state) {
+        PendantLinkState.none => '—',
+        PendantLinkState.connecting => 'connecting…',
+        PendantLinkState.connected => 'connected (reconnects by itself)',
+        PendantLinkState.waiting => next == null
+            ? 'not reachable; trying again'
+            : 'not reachable; trying again at ${next.hour.toString().padLeft(2, '0')}:'
+                '${next.minute.toString().padLeft(2, '0')}:${next.second.toString().padLeft(2, '0')}',
+        PendantLinkState.off => 'disconnected by you',
+        PendantLinkState.noPermission => 'Bluetooth permission missing',
+      };
 
   Widget _kv(String k, String v) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 2),

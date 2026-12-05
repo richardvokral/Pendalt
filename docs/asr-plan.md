@@ -107,6 +107,14 @@ transcript and timestamps.
 
 ## Flow
 
+> **As built (M2, 2026-12-05):** the server is the Vercel app in `web/`, not
+> Neon Functions. The phone uploads pieces of ≤ ~10 min straight to
+> `POST /api/v1/chunks` (well under Vercel's 4.5 MB limit, so no presigned
+> URLs); audio goes to Neon Object Storage or, until that is set up, the
+> database. Processing runs after requests, not on upload triggers or a
+> nightly batch. Details: `web/README.md` "Phone sync" and decisions.md
+> "M2: phone sync". The sketch below is the original plan.
+
 ```
 Phone: speech chunk .ogg + start/end time      (local lossless day file always kept)
   → ask a Neon Function for an upload URL → upload to the Neon bucket (queued, retried)

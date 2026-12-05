@@ -266,6 +266,10 @@ the phone afterwards, and uninstalling the app deletes them (see
    live/backlog overlap dedupe automatically.
    **Measured by:** "Backlog duplicating live audio" in the Export & check report
    (`ContinuityStats.backlogInsideLive`).
+   **Upload (M2):** the phone stores both copies, but the uploader leaves out
+   live frames within 2 s of a backlog frame (`dropLiveDuplicates`), so the
+   server transcribes each moment once; the server replaces the earlier live
+   pieces when the backlog pieces arrive.
 3. ⚠️ **Bonding flow.** Confirm the pendant pairs cleanly via `createBond()` and
    that RX notify only works post-bond.
 4. ⚠️ **Keepalive.** `onNetworkSocketReconnected()` re-sends enable-data-stream;

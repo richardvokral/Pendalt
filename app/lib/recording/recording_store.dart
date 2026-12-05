@@ -276,6 +276,22 @@ class RecordingStore {
     await _queue.run(_closeFiles);
   }
 
+  /// Every stored session under [baseDir] (one folder per phone day), by id.
+  static Future<List<RecordingSession>> listSessions(Directory baseDir) async {
+    final root = Directory(p.join(baseDir.path, 'sessions'));
+    if (!await root.exists()) return [];
+    final sessions = <RecordingSession>[];
+    await for (final e in root.list()) {
+      if (e is Directory) sessions.add(RecordingSession.forDir(e.path));
+    }
+    sessions.sort((a, b) => a.id.compareTo(b.id));
+    return sessions;
+  }
+
+  /// The capture time of one `index.jsonl` line, without a full JSON parse;
+  /// null for a damaged line.
+  static int? indexLineTimestamp(String line) => _IndexEntry.quickTimestamp(line);
+
   /// The most recently written session under [baseDir], or null.
   static Future<RecordingSession?> latestSession(Directory baseDir) async {
     final root = Directory(p.join(baseDir.path, 'sessions'));
@@ -302,25 +318,38 @@ class RecordingStore {
   /// so exporting part of a long day never holds the whole day in memory;
   /// frame bytes are read from `audio.bin` in coalesced ranges.
   ///
+  /// [indexStart]/[indexEnd] (byte positions in `index.jsonl`, on line
+  /// boundaries) read only part of the index; the sync catalog knows where a
+  /// stretch of time sits. Line numbers in warnings then count from there, and
+  /// [SessionContents.unindexedBytes] is not computed (0).
+  ///
   /// Tolerates a crash-damaged tail: unusable lines are counted in
   /// [SessionContents.skippedIndexLines] and logged. Safe to call while the
   /// session is being recorded (audio is always written before its index line).
-  static Future<SessionContents> readSession(RecordingSession session, {int? fromMs, int? toMs}) async {
+  static Future<SessionContents> readSession(RecordingSession session,
+      {int? fromMs, int? toMs, int? indexStart, int? indexEnd}) async {
     final indexFile = File(session.indexPath);
     final audioFile = File(session.audioPath);
     if (!await indexFile.exists() || !await audioFile.exists()) {
       return SessionContents(frames: const [], skippedIndexLines: 0, unindexedBytes: 0);
     }
+    final partial = indexStart != null || indexEnd != null;
     final audioLengthBefore = await audioFile.length();
 
     final entries = <_IndexEntry>[];
     final lineNumbers = <int>[];
     var skipped = 0;
     var lineNo = 0;
-    final lines = indexFile.openRead().transform(utf8.decoder).transform(const LineSplitter());
+    final lines = indexFile.openRead(indexStart, indexEnd).transform(utf8.decoder).transform(const LineSplitter());
     await for (final line in lines) {
       lineNo++;
       if (line.trim().isEmpty) continue;
+      if (partial) {
+        // Cheap pre-filter: most lines of a stretch are outside a short range.
+        // (A whole-index read parses every line, to find unindexed audio.)
+        final quick = _IndexEntry.quickTimestamp(line);
+        if (quick != null && ((fromMs != null && quick < fromMs) || (toMs != null && quick > toMs))) continue;
+      }
       try {
         entries.add(_IndexEntry.parse(line));
         lineNumbers.add(lineNo);
@@ -352,7 +381,7 @@ class RecordingStore {
     return SessionContents(
       frames: [for (var i = 0; i < wanted.length; i++) wanted[i].toFrame(bytes[i])],
       skippedIndexLines: skipped,
-      unindexedBytes: audioLengthBefore > indexedEnd ? audioLengthBefore - indexedEnd : 0,
+      unindexedBytes: !partial && audioLengthBefore > indexedEnd ? audioLengthBefore - indexedEnd : 0,
     );
   }
 

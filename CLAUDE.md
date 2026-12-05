@@ -4,27 +4,34 @@
 
 ---
 
-## ⛔ CURRENT FOCUS: M1 device sign-off + M2 web backend
+## ⛔ CURRENT FOCUS: M1 device sign-off + M2 app ↔ web sync on the phone
 
 M0 is done on the real pendant. M1 is built and waits on the on-phone checks
-(`docs/device-testing.md`). By the user's request (2026-12-05), **M2** started:
-the online part in `web/` (Next.js on Vercel + Neon Postgres via Drizzle).
+(`docs/device-testing.md`). **M2** (by the user's request, 2026-12-05): the
+online part in `web/` (Next.js on Vercel + Neon Postgres via Drizzle) and the
+app's sync with it are built; they wait on the on-phone check (section 5).
 
-- **Flutter app:** still capture only. No product UI, navigation or theming. The
-  app makes **no backend calls** until the upload client is the task at hand.
-- **web/:** admin (migrations, API keys, model choice, playground, device tokens)
-  and switchable providers: transcription (OpenAI `gpt-transcribe`, Soniox),
-  summary (OpenAI, Anthropic). Keep env vars to the three in `web/README.md`;
-  API keys live encrypted in the database, not in env vars.
+- **Flutter app:** remembers one pendant (auto-connect), lists days by
+  recording time, uploads settled pieces of audio (`lib/sync/`) and shows the
+  server's day and conversation summaries. Tabs: Days | Pendant (the M0/M1
+  harness) | Settings. Keep the UI minimal; **all processing is on the server**
+  and the app shows the server's text unchanged (identical to the web).
+- **Uploads never touch capture:** they only read the store; the capture path
+  stays append-only and lossless. Pieces are cut locally (see decisions.md
+  "M2: phone sync"); the server replaces chunks whose times overlap a new one.
+- **web/:** admin (migrations, API keys, models, days, storage, playground,
+  devices), device API (`/api/v1/chunks`, `/days`, `/days/<day>`,
+  `/days/<day>/summarize`, `/ping`), background processing after responses.
+  Keep env vars to the three in `web/README.md`; API and storage keys live
+  encrypted in the database, not in env vars.
 - **One user now, never block more:** every table has `user_id`, and all queries
   are scoped by it.
-- Not yet: phone upload, object storage, background processing, product UI.
 
 | Phase | Done when |
 |---|---|
 | **M0** ✅ | App connects to the pendant, runs the init handshake, subscribes to the audio characteristic, and writes received audio bytes to a file on the device. Codec identified. |
 | **M1** | Continuous, timestamped recording that merges live audio **and** post-reconnect backlog into one timeline. Foreground service keeps it alive with the screen off. A playback test confirms audio is intact and **not fragmented**. |
-| **M2** | Web backend on Vercel + Neon: admin, switchable transcription/summary models, playground (built). Then phone upload → storage → background transcription. |
+| **M2** | Web backend on Vercel + Neon: admin, switchable transcription/summary models, playground. Phone upload → storage → background transcription → conversations → day summaries, shown identically in the app and on the web (built; on-phone check pending). |
 
 If M0 reveals the audio is encrypted/unreadable or the handshake can't be reproduced → **stop and flag to the human.** The whole project gates on M0.
 
@@ -45,7 +52,7 @@ Revive a discontinued Limitless Pendant. Reuse **only** Omi's Bluetooth layer to
 5. **Serialize BLE operations.** Android GATT does one operation at a time. Never issue concurrent reads/writes (see gotchas) — queue them.
 6. **Log everything on the BLE/recording path.** No empty `catch` blocks. Surface and log every error with context.
 7. **Verify against the real device, not assumptions.** When you learn the actual protocol, record it in `docs/ble-protocol.md`.
-8. **Stay in phase.** The app makes no backend calls and gets no UI polish until that is the task at hand; the backend lives in `web/` (M2).
+8. **Stay in phase.** The app talks to the backend only through `lib/api/pendalt_api.dart` (device token), and gets no UI polish beyond what the task asks; the backend lives in `web/` (M2).
 
 ---
 
@@ -156,9 +163,10 @@ tests, migrations in sync, build); Vercel deploys it.
 lib/
 ├── ble/            # ← Omi's transport + limitless_connection (attributed). Connect, handshake, subscribe.
 ├── recording/      # continuous append-only store, SQLite index, timestamp stitching, segmenter
-├── sync/           # STUB this phase
-├── api/            # STUB this phase
-├── ui/             # STUB this phase — a single debug screen is fine (status, byte counter, record toggle)
+├── sync/           # M2: day catalog, local cutting, upload ledger, sync service, server day models
+├── api/            # M2: device API client + connection code (ServerLink)
+├── ui/             # tabs: Days (server summaries), Pendant (M0/M1 debug harness), Settings
+├── app_services.dart # app-wide controller, remembered pendant, sync
 └── main.dart
 web/                # M2: Next.js (Vercel) + Drizzle (Neon). Admin, providers, API. See web/README.md
 docs/
@@ -168,7 +176,7 @@ docs/
 └── asr-plan.md     # transcription/summary/storage plan (providers + admin built in web/)
 ```
 
-A minimal **debug screen** (connection state, battery, bytes-received counter, start/stop, "play last session") is allowed in M0–M1 — it's a test harness, not the product UI.
+The Pendant tab is still the M0/M1 **debug harness** (connection state, battery, counters, backlog, export & check). The Days and Settings tabs are the minimal M2 product UI.
 
 ---
 

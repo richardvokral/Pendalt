@@ -37,6 +37,9 @@ dependencies:
   # Share exported recordings / log files off the phone without adb.
   share_plus: ^13.3.1
 
+  # --- M2: upload recordings to the web backend, fetch summaries ---
+  http: ^1.6.0
+
   # NOTE: the per-frame index is a lossless append-only JSONL sidecar for now
   # (byte offset, length, timestamp, source, id). A SQLite/drift index can
   # replace it later for query performance — see docs/decisions.md.

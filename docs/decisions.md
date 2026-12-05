@@ -233,17 +233,98 @@ separate project in `web/` and changes nothing on the capture path.
   transcript. Defaults: OpenAI `gpt-transcribe` and OpenAI `gpt-6.2-sol`
   (the user starts with OpenAI). Soniox is the choice for speaker labels.
 - **Device tokens for the phone** (`pdt_…`, only the SHA-256 is stored, revocable).
-  Only `GET /api/v1/ping` uses them so far. Upload comes next.
-- **Not built:** phone upload, object storage (Neon Object Storage per
-  asr-plan.md), background processing. Today transcription runs inside the
-  admin request (≤ 4.3 MB because Vercel's body limit is 4.5 MB, ≤ 300 s).
+  The admin shows them once as a **connection code** `https://<host>#pdt_…`
+  (server address + token in one string to paste into the app).
+
+## M2: phone sync, days and conversations (2026-12-05)
+
+The user asked to link the app and the web: the app remembers one pendant,
+knows which days have audio, uploads it, and shows the same day and
+conversation summaries as the web. Processing is online only.
+
+**Server (`web/src/lib/chunks.ts`, `processing.ts`, `days.ts`)**
+
+- **The phone uploads short pieces straight to Vercel** (`POST /api/v1/chunks`,
+  Ogg Opus, ≤ 4 MB, start/end times in the query). A piece is ≤ ~11 min
+  (~1.4 MB), so the 4.5 MB body limit never matters and no presigned
+  object-storage upload is needed.
+- **Idempotent and self-correcting.** Same times + same bytes → `exists`. A
+  piece that overlaps stored ones **replaces** them (audio, transcript and row):
+  the phone's newest cut of a stretch of time is the truth. That is how late
+  backlog and the live/backlog duplicate (below) are fixed on the server.
+- **Audio storage is switchable**: Neon Object Storage (S3 API, signed with
+  aws4fetch; credentials stored encrypted like the API keys, entered on the
+  **Storage** page and tested before saving) or, until it is set up, base64 in
+  Postgres. Each chunk records where its audio is.
+- **Processing runs after responses** (`after()` in the device routes), under a
+  per-user lease so runs never overlap, with a time budget; whatever is left
+  continues on the next request. The phone's periodic `GET /api/v1/days` keeps
+  it moving (Vercel Hobby has no frequent cron). Steps: transcribe pending
+  chunks in time order, each with the end of the previous transcript as
+  context → rebuild changed days into **conversations** (pause ≥ gap, default
+  10 min, configurable) → summarize closed conversations → summarize days after
+  local midnight (or on "Summarize now"). Content hashes skip repeat work;
+  failures back off (2ⁿ min, 5 tries).
+- **Days are in the user's time zone** (setting, default Europe/Prague). The
+  app shows clock times in the phone's zone; they match while both are the same.
+- **One view for both clients.** `listDays`/`getDay` build what the admin
+  pages and the device API return, so the app shows the server's title and
+  summary text as is (plain text with Markdown marks, like the web's
+  `white-space: pre-wrap`). Nothing is summarized on the phone.
+
+**App (`app/lib/sync/`, `app/lib/recording/pendant_link.dart`)**
+
+- **Days by recording time, not by folder.** Storage folders are per *received*
+  day (June backlog sits in December's folder). `DayCatalog` reads the folders'
+  append-only `index.jsonl` incrementally (from a saved byte offset) into
+  (local day, hour) buckets with a frame count, time range, index byte range
+  and a version that goes up when audio for it arrives.
+- **Cuts are local, so a day is processed an hour at a time.** Pieces end at a
+  pause ≥ 2 min, and never cross the 10-minute grid lines of wall time: near
+  each line the piece is cut at the largest pause in the minute before it. A
+  cut depends only on audio within ~3 minutes of it, so (tested) cutting hour
+  by hour gives exactly the pieces of cutting the whole day, memory stays at
+  one hour of audio, and backlog arriving months later changes only the pieces
+  around it. An earlier "max 5 min from the piece's start" rule shifted every
+  later cut when audio was added early in a long stretch.
+- **Live audio the backlog repeats is dropped before upload.** The pendant
+  stores what it streams live (seen on the device), so after an offload the
+  same moment exists twice with different clocks. Live frames within 2 s of a
+  backlog frame are left out; the backlog copy (pendant clock, complete) is
+  kept. Live pieces go up first (minutes after the speech), and are replaced
+  by the server when the backlog for that time arrives. Clock drift beyond 2 s
+  would leave a few seconds doubled at the edges.
+- **Neighbouring pieces never overlap in time** (an end is capped at the next
+  piece's start): the server's overlap-replaces rule would otherwise make
+  neighbours delete each other.
+- **A piece goes up once it ended ≥ 3 min ago** (live audio can't change it
+  any more). The ledger (`sync/state.json`) mirrors the server's rule (an
+  upload drops overlapping keys) and remembers each hour's catalog versions, so
+  an unchanged hour is not even read. Losing it costs only re-sending (the
+  server answers `exists`). A new server starts it over; the same server with
+  a new token keeps it.
+- **Uploads wait while a backlog download runs** (that audio lands in the same
+  hours, and BLE gets the phone's attention). A pass runs every 5 min, uploads
+  newest day first for up to 4 minutes, then continues 15 s later. Pieces the
+  server refuses (400/413) are logged and skipped for good; network errors stop
+  the pass.
+- **One remembered pendant.** The first successful connect saves it in
+  `settings.json`; on start the app connects to it, retrying every 30 s → 2 min
+  until it answers. Disconnect stops that until the next Connect; Forget clears
+  it. The controller now lives for the app (recording continues whichever tab
+  is open).
+- **Product UI starts here, minimal:** tabs Days | Pendant (the M0/M1 harness)
+  | Settings (connection code, sync status). Day detail = server day summary,
+  conversations with summaries and expandable transcripts, "Summarize now".
+- **`INTERNET` permission** added to the main manifest (debug builds had it
+  implicitly; release builds would have failed every request).
 
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
   flutter_foreground_task 9.2.2, permission_handler 12.0.3, logger 2.7.0,
   path_provider 2.1.6, just_audio 0.10.6 (MIT; playback test), share_plus 13.3.1
-  (BSD-3; share exports and logs). Flutter 3.44.2 / Dart 3.12.2.
+  (BSD-3; share exports and logs), http 1.6 (BSD-3; M2 upload). Flutter 3.44.2 / Dart 3.12.2.
 - Android: `minSdk 26`, `compileSdk 36` (required by flutter_blue_plus_android and shared_preferences_android), `targetSdk 35`.
 - ⚠️ Flutter warns that `flutter_foreground_task` 9.2.2 still applies the Kotlin
   Gradle Plugin, and that future Flutter versions will refuse to build such
@@ -256,7 +337,12 @@ separate project in `web/` and changes nothing on the capture path.
   0 invalid Opus packets. ACK frees pages, and the whole backlog (June to
   December) downloaded intact. See "Observed on the real device" in
   ble-protocol.md.
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (117 tests):
+- ✅ In-container (M2 sync): `flutter test` green (145 tests), adding the
+  chunker (hour-by-hour = whole day, live/backlog duplicates, no overlaps,
+  late audio changes only nearby pieces), day catalog, ledger, connection code,
+  sync passes against a fake server with the real replace rule, and the Days
+  screens. Web: 41 tests, lint, types, build.
+- ✅ In-container (M1): `flutter analyze` clean; `flutter test` green (117 tests):
   stitcher, segmenter, frame factory (multi-page backlog), store (resume,
   crash-damaged index, concurrent appends, midnight rollover), Ogg writer (CRC,
   lacing, round-trip), exporter + continuity report, ffmpeg decode equality,

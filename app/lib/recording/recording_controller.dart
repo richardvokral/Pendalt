@@ -85,10 +85,10 @@ class RecordingController {
 
   RecordingSession? get session => _store?.session;
 
-  /// Load the saved settings. Call once before [connect].
-  Future<void> init() async {
-    final dir = await getApplicationDocumentsDirectory();
-    _settings = await CaptureSettings.load(dir);
+  /// Load the saved settings ([settings] if the app already has them). Call
+  /// once before [connect].
+  Future<void> init({CaptureSettings? settings}) async {
+    _settings = settings ?? await CaptureSettings.load(await getApplicationDocumentsDirectory());
     autoOffload.value = _settings!.autoOffload;
     Logger.info('RecordingController: auto-offload ${autoOffload.value ? 'on' : 'off'}');
   }
