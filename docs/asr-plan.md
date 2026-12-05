@@ -78,8 +78,9 @@ transcript and timestamps.
 2. **If live audio streams continuously**, add voice detection on the phone
    (Silero, e.g. the `vad` or `vad_plus` package; needs an Opus decoder on the
    phone).
-   - Cheap first pass to try, untested: if the pendant encodes at a variable
-     bitrate, silent frames are much smaller packets. That needs no decoding.
+   - ~~Cheap first pass: silent frames are smaller packets.~~ Doesn't work:
+     the pendant's packets are 35–57 bytes whatever is said (see
+     ble-protocol.md, codec), so finding silence needs decoding.
 3. **Never send silence.** It costs per minute, and Whisper-family models
    invent text on silence.
 4. **Chunk** = one speech run, split at pauses ≥ 1–2 s, merged up to 1–2 min.
@@ -88,7 +89,7 @@ transcript and timestamps.
 
 ## Storage: Neon Object Storage, not R2
 
-- **Price doesn't matter at this size.** ~7.5 MB per audio hour; even 8 h a day
+- **Price doesn't matter at this size.** ~7.8 MB per audio hour (measured); even 8 h a day
   is ~22 GB a year, about $0.50 a month on Neon ($0.023/GB-month). R2 is a
   little cheaper (~$0.015/GB-month, no download fees).
 - **Neon fits better:**
@@ -128,6 +129,13 @@ Phone: speech chunk .ogg + start/end time      (local lossless day file always k
 
 - Does the pendant send only speech (live and backlog)? This decides between
   gap-based chunking and phone voice detection.
+  - **Backlog: it looks like it.** The 2026-12-05 export holds 39 min 42 s
+    recorded between June and December, and only 83 s of it are pauses of
+    0.5 s or more (below −40 dB). The pendant stores speech; the silences are
+    the gaps between its recordings. Live audio: still open.
+  - Consequence: a long export is mostly speech with the gaps cut out, so one
+    file can mix days. Transcribing per chunk with its start time (Flow above)
+    keeps the times.
 - How much audio a day actually arrives (cost estimate).
 
 ## Sources

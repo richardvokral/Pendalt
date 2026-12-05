@@ -66,6 +66,11 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
 - On the wire: RX notifications are protobuf-wrapped and **fragmented**
   (`index`/`seq`/`num_frags`); fragments are reassembled per index, then Opus
   frames are extracted. Valid Opus TOC bytes observed: `0xb8 0x78 0xf8 0xb0 0x70 0xf0`.
+- **Observed in the whole-day export (2026-12-05, 39 min 42 s, 119,110 packets):**
+  every packet has TOC `0xb8` (config 23 = CELT wideband, 20 ms, one frame).
+  Packets are 35–57 bytes (median 41), so about **16 kbit/s, nearly constant**:
+  quiet moments do **not** make packets smaller. In Ogg that is ~7.8 MB per
+  hour of audio. ffmpeg decodes all of it with 0 errors.
 
 ## Live vs backlog (the stitching crux)
 
