@@ -12,8 +12,9 @@ export default async function DevicesPage() {
     <>
       <h1>Devices</h1>
       <p className="muted">
-        A token lets the phone app call this server (<code>Authorization: Bearer pdt_…</code>). Check one with{" "}
-        <code>GET /api/v1/ping</code>. Only a hash is stored.
+        Create a token for the phone, then paste the <strong>connection code</strong> it shows into the app (Settings →
+        Server). Easiest: open this page on the phone and use Copy. The code is this server&apos;s address and the token
+        (<code>Authorization: Bearer pdt_…</code>); only a hash of the token is stored. Revoking a token cuts the phone off.
       </p>
       <section className="card">
         <ActionForm action={createDeviceAction} submit="Create token" pendingText="Creating…">

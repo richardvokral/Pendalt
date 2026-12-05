@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 
 import { summaries, transcripts } from "@/db/schema";
 import type { Db } from "@/db/types";
@@ -28,7 +28,8 @@ export async function recentTranscripts(db: Db, userId: string, limit = 30) {
       createdAt: transcripts.createdAt,
     })
     .from(transcripts)
-    .where(eq(transcripts.userId, userId))
+    // Phone audio is listed on the Days page, piece by piece.
+    .where(and(eq(transcripts.userId, userId), ne(transcripts.source, "phone")))
     .orderBy(desc(transcripts.createdAt))
     .limit(limit);
 }

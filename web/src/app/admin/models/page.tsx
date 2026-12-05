@@ -93,8 +93,34 @@ export default async function ModelsPage() {
           <p className="muted">
             OpenAI: {summaryProviders[0].suggestedModels.map((m) => m).join(", ")}. Claude: {summaryProviders[1].suggestedModels.join(", ")}.
           </p>
-          <label htmlFor="s.instructions">Instructions</label>
+          <label htmlFor="s.instructions">Instructions for the playground</label>
           <textarea id="s.instructions" name="s.instructions" defaultValue={s.summary.instructions} style={{ minHeight: "12rem" }} />
+        </section>
+
+        <section className="card">
+          <h2 style={{ marginTop: 0 }}>Days and conversations (phone audio)</h2>
+          <p className="muted">
+            Uses the summary provider and model above. A conversation ends after a silence of the gap below; its summary is written
+            then. A day&apos;s summary is written after midnight (or on request on the Days page). Changing the time zone or the gap
+            rebuilds all days.
+          </p>
+          <div className="row">
+            <div>
+              <label htmlFor="d.timezone">Time zone</label>
+              <input id="d.timezone" name="d.timezone" defaultValue={s.days.timezone} placeholder="Europe/Prague" required />
+            </div>
+            <div>
+              <label htmlFor="d.gap">New conversation after a silence of (minutes)</label>
+              <input id="d.gap" name="d.gap" type="number" min={1} max={240} defaultValue={s.days.conversationGapMinutes} required />
+            </div>
+          </div>
+          <p className="muted">
+            Answers must start with a title line, then an empty line, then the summary: the title is shown separately in the app.
+          </p>
+          <label htmlFor="d.conversationInstructions">Instructions for a conversation</label>
+          <textarea id="d.conversationInstructions" name="d.conversationInstructions" defaultValue={s.days.conversationInstructions} style={{ minHeight: "10rem" }} />
+          <label htmlFor="d.dayInstructions">Instructions for a day</label>
+          <textarea id="d.dayInstructions" name="d.dayInstructions" defaultValue={s.days.dayInstructions} style={{ minHeight: "10rem" }} />
         </section>
       </ActionForm>
     </>

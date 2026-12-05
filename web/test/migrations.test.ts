@@ -32,7 +32,10 @@ describe("migrations", () => {
     const tables = (await pg.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by 1")).rows.map(
       (r) => r.tablename,
     );
-    expect(tables).toEqual(["device_tokens", "provider_keys", "summaries", "transcripts", "user_settings", "users"]);
+    expect(tables).toEqual([
+      "audio_objects", "chunks", "conversations", "days", "device_tokens", "leases",
+      "provider_keys", "summaries", "transcripts", "user_settings", "users",
+    ]);
 
     expect(await applyMigrations(ex, migrations)).toEqual([]);
     const report = await migrationStatus(ex, migrations);

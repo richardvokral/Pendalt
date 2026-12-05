@@ -48,7 +48,8 @@ export function mockFetch(handler: (call: Call) => Response | Promise<Response>)
     } else if (body && type.includes("json")) {
       body = JSON.parse(typeof body === "string" ? body : await new Response(body as BodyInit).text());
     }
-    const call = { url, method: (init?.method ?? "GET").toUpperCase(), headers, body };
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    const call = { url, method: method.toUpperCase(), headers, body };
     calls.push(call);
     return handler(call);
   }) as typeof fetch;

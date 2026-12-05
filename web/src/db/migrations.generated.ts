@@ -23,5 +23,28 @@ export const migrations: BundledMigration[] = [
       "\nCREATE INDEX \"transcripts_user_created\" ON \"transcripts\" USING btree (\"user_id\",\"created_at\");",
       "\nCREATE UNIQUE INDEX \"users_one_owner\" ON \"users\" USING btree (\"role\") WHERE \"users\".\"role\" = 'owner';"
     ]
+  },
+  {
+    "tag": "0001_phone_sync",
+    "folderMillis": 1796511635396,
+    "hash": "b87077f8cb04a35c73064415f4144f1296d664c6c2c1145695780f91843171ee",
+    "statements": [
+      "CREATE TABLE \"audio_objects\" (\n\t\"key\" text PRIMARY KEY NOT NULL,\n\t\"user_id\" uuid NOT NULL,\n\t\"content_type\" text NOT NULL,\n\t\"base64\" text NOT NULL,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n",
+      "\nCREATE TABLE \"chunks\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"user_id\" uuid NOT NULL,\n\t\"device_id\" uuid,\n\t\"start_ms\" bigint NOT NULL,\n\t\"end_ms\" bigint NOT NULL,\n\t\"day\" text NOT NULL,\n\t\"frames\" integer NOT NULL,\n\t\"audio_ms\" integer NOT NULL,\n\t\"bytes\" integer NOT NULL,\n\t\"sha256\" text NOT NULL,\n\t\"audio_store\" text NOT NULL,\n\t\"audio_key\" text NOT NULL,\n\t\"status\" text DEFAULT 'pending' NOT NULL,\n\t\"attempts\" integer DEFAULT 0 NOT NULL,\n\t\"error\" text,\n\t\"transcript_id\" uuid,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n",
+      "\nCREATE TABLE \"conversations\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"user_id\" uuid NOT NULL,\n\t\"day\" text NOT NULL,\n\t\"start_ms\" bigint NOT NULL,\n\t\"end_ms\" bigint NOT NULL,\n\t\"chunk_ids\" jsonb NOT NULL,\n\t\"content_hash\" text NOT NULL,\n\t\"transcribed\" boolean DEFAULT false NOT NULL,\n\t\"title\" text,\n\t\"summary\" text,\n\t\"provider\" text,\n\t\"model\" text,\n\t\"summarized_hash\" text,\n\t\"empty\" boolean DEFAULT false NOT NULL,\n\t\"attempts\" integer DEFAULT 0 NOT NULL,\n\t\"error\" text,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"conversations_user_hash\" UNIQUE(\"user_id\",\"content_hash\")\n);\n",
+      "\nCREATE TABLE \"days\" (\n\t\"user_id\" uuid NOT NULL,\n\t\"day\" text NOT NULL,\n\t\"dirty\" boolean DEFAULT true NOT NULL,\n\t\"version\" integer DEFAULT 0 NOT NULL,\n\t\"start_ms\" bigint,\n\t\"end_ms\" bigint,\n\t\"audio_ms\" integer DEFAULT 0 NOT NULL,\n\t\"chunk_count\" integer DEFAULT 0 NOT NULL,\n\t\"conversation_count\" integer DEFAULT 0 NOT NULL,\n\t\"content_hash\" text,\n\t\"title\" text,\n\t\"summary\" text,\n\t\"provider\" text,\n\t\"model\" text,\n\t\"summarized_hash\" text,\n\t\"summarize_now\" boolean DEFAULT false NOT NULL,\n\t\"attempts\" integer DEFAULT 0 NOT NULL,\n\t\"error\" text,\n\t\"updated_at\" timestamp with time zone DEFAULT now() NOT NULL,\n\tCONSTRAINT \"days_pk\" PRIMARY KEY(\"user_id\",\"day\")\n);\n",
+      "\nCREATE TABLE \"leases\" (\n\t\"user_id\" uuid NOT NULL,\n\t\"name\" text NOT NULL,\n\t\"until\" timestamp with time zone NOT NULL,\n\tCONSTRAINT \"leases_pk\" PRIMARY KEY(\"user_id\",\"name\")\n);\n",
+      "\nALTER TABLE \"audio_objects\" ADD CONSTRAINT \"audio_objects_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nALTER TABLE \"chunks\" ADD CONSTRAINT \"chunks_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nALTER TABLE \"chunks\" ADD CONSTRAINT \"chunks_device_id_device_tokens_id_fk\" FOREIGN KEY (\"device_id\") REFERENCES \"public\".\"device_tokens\"(\"id\") ON DELETE set null ON UPDATE no action;",
+      "\nALTER TABLE \"chunks\" ADD CONSTRAINT \"chunks_transcript_id_transcripts_id_fk\" FOREIGN KEY (\"transcript_id\") REFERENCES \"public\".\"transcripts\"(\"id\") ON DELETE set null ON UPDATE no action;",
+      "\nALTER TABLE \"conversations\" ADD CONSTRAINT \"conversations_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nALTER TABLE \"days\" ADD CONSTRAINT \"days_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nALTER TABLE \"leases\" ADD CONSTRAINT \"leases_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nCREATE INDEX \"chunks_user_start\" ON \"chunks\" USING btree (\"user_id\",\"start_ms\");",
+      "\nCREATE INDEX \"chunks_user_day\" ON \"chunks\" USING btree (\"user_id\",\"day\");",
+      "\nCREATE INDEX \"chunks_user_status\" ON \"chunks\" USING btree (\"user_id\",\"status\");",
+      "\nCREATE INDEX \"conversations_user_day\" ON \"conversations\" USING btree (\"user_id\",\"day\");"
+    ]
   }
 ];

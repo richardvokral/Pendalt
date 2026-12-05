@@ -41,6 +41,11 @@ export function ActionForm({
         <div>
           <p className="muted">Copy it now. It is not shown again.</p>
           <div className="token">{state.secret}</div>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={() => navigator.clipboard?.writeText(state.secret!)}>
+              Copy
+            </button>
+          </div>
         </div>
       )}
       {state?.list && (

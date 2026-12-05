@@ -37,7 +37,7 @@ table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
 th, td { text-align: left; padding: 0.4rem 0.5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 500; }
 label { display: block; font-size: 0.9rem; color: var(--muted); margin: 0.6rem 0 0.2rem; }
-input[type="text"], input[type="password"], input:not([type]), select, textarea { width: 100%; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
+input[type="text"], input[type="password"], input[type="number"], input:not([type]), select, textarea { width: 100%; padding: 0.45rem 0.55rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
 textarea { min-height: 8rem; font-family: ui-monospace, Menlo, monospace; font-size: 0.85rem; }
 input[type="checkbox"] { margin-right: 0.4rem; }
 button { font: inherit; padding: 0.45rem 0.9rem; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--panel); cursor: pointer; }
@@ -58,3 +58,7 @@ pre, .transcript { white-space: pre-wrap; word-break: break-word; background: va
 code { font-family: ui-monospace, Menlo, monospace; font-size: 0.9em; }
 .token { font-family: ui-monospace, Menlo, monospace; word-break: break-all; padding: 0.5rem; border: 1px dashed var(--ok); border-radius: 6px; }
 .login { max-width: 380px; margin: 12vh auto; }
+.summary { white-space: pre-wrap; word-break: break-word; }
+.conv { border-top: 1px solid var(--line); padding-top: 0.75rem; margin-top: 0.75rem; }
+.conv h3 { font-size: 1rem; margin: 0 0 0.25rem; }
+.pill.wait { border-color: var(--accent); }
