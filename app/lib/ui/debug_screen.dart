@@ -45,6 +45,14 @@ class _DebugScreenState extends State<DebugScreen> {
   bool _exporting = false;
 
   @override
+  void initState() {
+    super.initState();
+    _controller.init().catchError((Object e, StackTrace st) {
+      Logger.error('Loading settings failed: $e\n$st');
+    });
+  }
+
+  @override
   void dispose() {
     _scanSub?.cancel();
     FlutterBluePlus.stopScan();
@@ -99,6 +107,30 @@ class _DebugScreenState extends State<DebugScreen> {
   Future<void> _disconnect() async {
     await _controller.disconnect();
     await ForegroundServiceController.stop();
+  }
+
+  Future<void> _setAutoOffload(bool on) async {
+    if (on) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Auto-offload the pendant?'),
+          content: const Text(
+            'After every connect and reconnect the app downloads what the pendant stored '
+            'and tells the pendant to free those pages once they are saved on this phone.\n\n'
+            'Freed audio then exists only on this phone. Uninstalling the app deletes it, and '
+            'until the signing secrets are set every new build has to be installed fresh. '
+            'Export & share anything you want to keep before installing a new build.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Turn on')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    await _controller.setAutoOffload(on);
   }
 
   // ---- M1 playback test: export → report → play / share ----
@@ -320,7 +352,17 @@ class _DebugScreenState extends State<DebugScreen> {
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            ValueListenableBuilder<bool>(
+              valueListenable: _controller.autoOffload,
+              builder: (_, on, _) => SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Auto-offload pendant'),
+                subtitle: const Text('Pull backlog on every (re)connect; free pages once saved'),
+                value: on,
+                onChanged: _setAutoOffload,
+              ),
+            ),
             OutlinedButton.icon(
               onPressed: _exporting ? null : _exportAndCheck,
               icon: const Icon(Icons.fact_check),
@@ -363,9 +405,9 @@ class _DebugScreenState extends State<DebugScreen> {
               valueListenable: _controller.batteryLevel,
               builder: (_, lvl, _) => _kv('Battery', lvl < 0 ? '—' : '$lvl%'),
             ),
-            ValueListenableBuilder<bool>(
-              valueListenable: _controller.backlogSyncing,
-              builder: (_, on, _) => _kv('Backlog sync', on ? 'ON' : 'off'),
+            ValueListenableBuilder<String?>(
+              valueListenable: _controller.backlog,
+              builder: (_, progress, _) => _kv('Backlog', progress ?? 'idle'),
             ),
             ValueListenableBuilder<String?>(
               valueListenable: _controller.sessionDir,

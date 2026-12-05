@@ -8,50 +8,87 @@ import '../ble/ble_types.dart';
 import '../ble/flutter_blue_plus_transport.dart';
 import '../ble/limitless_connection.dart';
 import 'audio_frame.dart';
+import 'backlog_offloader.dart';
+import 'capture_settings.dart';
 import 'frame_factory.dart';
 import 'recording_store.dart';
 
 /// Orchestrates M0/M1 capture: connect → handshake (inside the connection) →
 /// subscribe to live audio + backlog flash pages → append losslessly to the
 /// store. Pure wiring; the testable logic lives in [FrameFactory],
-/// `FrameStitcher` and `ConversationSegmenter`.
+/// [BacklogOffloader], [RecordingStore], `FrameStitcher` and
+/// `ConversationSegmenter`.
 ///
 /// Memory: nothing here grows with recording length. Frames go straight to
 /// disk; the merged timeline is built from the stored index when needed
 /// (`RecordingStore.loadFrames` + `FrameStitcher.stitch`), never kept in RAM
 /// for the whole session.
 class RecordingController {
-  /// How often backlog pages are drained from LimitlessDeviceConnection.
-  static const Duration batchDrainInterval = Duration(seconds: 5);
-
   /// How often live-delivery statistics are logged.
   static const Duration liveStatsInterval = Duration(minutes: 1);
+
+  /// How often the pendant's storage status is logged while connected (tells
+  /// whether the pendant also stores audio while it streams live).
+  static const Duration storageStatusInterval = Duration(minutes: 15);
+
+  /// Wait after a (re)connect before pulling the backlog, so the handshake /
+  /// Omi's re-subscribe and enable-data-stream go first.
+  static const Duration offloadDelay = Duration(seconds: 5);
 
   LimitlessDeviceConnection? _conn;
   FlutterBluePlusTransport? _transport;
   RecordingStore? _store;
   FrameFactory? _frames;
+  BacklogOffloader? _offloader;
+  CaptureSettings? _settings;
 
   StreamSubscription? _audioSub;
   StreamSubscription? _flashSub;
-  Timer? _batchDrainTimer;
   Timer? _liveStatsTimer;
+  Timer? _storageStatusTimer;
+  Timer? _offloadTimer;
+
+  /// Capture is running (connect() finished); state changes after this are
+  /// link drops and reconnects.
+  bool _capturing = false;
+  bool _linkDropped = false;
+
+  /// Frame writes that failed so far (each one is logged where it happens).
+  int _writeFailures = 0;
+
+  /// Next time to check whether the local day changed (midnight rollover).
+  int _nextDayCheckMs = 0;
 
   // Live frames that arrived in the current event-loop turn (one BLE payload
   // = one burst); timestamped together by FrameFactory.liveBurst.
   final List<List<int>> _liveBurst = [];
   int _liveBurstArrivalMs = 0;
+  Completer<void>? _burstBoundary;
 
   final ValueNotifier<DeviceConnectionState> connectionState =
       ValueNotifier(DeviceConnectionState.disconnected);
   final ValueNotifier<int> bytesReceived = ValueNotifier(0);
   final ValueNotifier<int> framesReceived = ValueNotifier(0);
   final ValueNotifier<int> batteryLevel = ValueNotifier(-1);
-  final ValueNotifier<bool> backlogSyncing = ValueNotifier(false);
+
+  /// What the backlog offload is doing, or null when it isn't running.
+  final ValueNotifier<String?> backlog = ValueNotifier(null);
+
+  /// Pull the backlog after every (re)connect and free saved pages on the
+  /// pendant ([CaptureSettings.autoOffload]).
+  final ValueNotifier<bool> autoOffload = ValueNotifier(false);
   final ValueNotifier<String?> sessionDir = ValueNotifier(null);
   final ValueNotifier<String> status = ValueNotifier('idle');
 
   RecordingSession? get session => _store?.session;
+
+  /// Load the saved settings. Call once before [connect].
+  Future<void> init() async {
+    final dir = await getApplicationDocumentsDirectory();
+    _settings = await CaptureSettings.load(dir);
+    autoOffload.value = _settings!.autoOffload;
+    Logger.info('RecordingController: auto-offload ${autoOffload.value ? 'on' : 'off'}');
+  }
 
   /// Connect to [deviceId], run the handshake, and start capturing.
   ///
@@ -67,26 +104,31 @@ class RecordingController {
       _store = RecordingStore(dir);
       final session = await _store!.startSession();
       sessionDir.value = session.dir;
+      _nextDayCheckMs = _startOfNextDayMs(DateTime.now());
       _frames = FrameFactory(streamEpochMs: DateTime.now().millisecondsSinceEpoch);
 
       _transport = FlutterBluePlusTransport(deviceId, requiresBond: true);
-      _conn = LimitlessDeviceConnection(_transport!);
+      final conn = LimitlessDeviceConnection(_transport!);
+      _conn = conn;
+      _offloader = BacklogOffloader(
+        pendant: _LimitlessBacklog(conn, _liveBurstBoundary),
+        flushAndCountWriteFailures: _flushAndCountWriteFailures,
+        freePages: autoOffload.value,
+        onProgress: (p) => backlog.value = p,
+      );
 
-      await _conn!.connect(onConnectionStateChanged: (id, s) {
-        Logger.info('RecordingController: $id is now ${s.name}');
-        connectionState.value = s;
-      });
+      await conn.connect(onConnectionStateChanged: _onConnectionStateChanged);
       connectionState.value = DeviceConnectionState.connected;
 
-      _audioSub = await _conn!.performGetBleAudioBytesListener(
+      _audioSub = await conn.performGetBleAudioBytesListener(
         onAudioBytesReceived: _onLiveFrame,
       );
       if (_audioSub == null) {
         throw StateError('Audio listener unavailable: device not initialized');
       }
-      _flashSub = _conn!.getFlashPageStream().listen(_onFlashPage);
-      _batchDrainTimer = Timer.periodic(batchDrainInterval, (_) => _drainBatchPages());
+      _flashSub = conn.getFlashPageStream().listen(_onFlashPage);
       _liveStatsTimer = Timer.periodic(liveStatsInterval, (_) => _logLiveStats());
+      _storageStatusTimer = Timer.periodic(storageStatusInterval, (_) => _logStorageStatus());
     } catch (e, st) {
       Logger.error('RecordingController: connect to $deviceId failed: $e\n$st');
       // Tear everything down so no orphaned link / reconnect loop survives.
@@ -101,7 +143,49 @@ class RecordingController {
       Logger.warning('RecordingController: battery read failed: $e');
     }
 
+    _capturing = true;
     status.value = 'recording';
+    if (autoOffload.value) _scheduleOffload('connect');
+  }
+
+  void _onConnectionStateChanged(String id, DeviceConnectionState s) {
+    Logger.info('RecordingController: $id is now ${s.name}');
+    connectionState.value = s;
+    if (!_capturing) return;
+    if (s == DeviceConnectionState.disconnected) {
+      _linkDropped = true;
+      _offloadTimer?.cancel();
+      _offloader?.linkLost();
+    } else if (s == DeviceConnectionState.connected && _linkDropped) {
+      _linkDropped = false;
+      _onReconnected();
+    }
+  }
+
+  /// The link came back (same session, same file). Pull what the pendant
+  /// stored while we were away, if auto-offload is on.
+  void _onReconnected() {
+    Logger.info('RecordingController: reconnected; recording continues in ${session?.id}');
+    _offloadTimer?.cancel();
+    _offloadTimer = Timer(offloadDelay, () async {
+      final conn = _conn;
+      final offloader = _offloader;
+      if (conn == null || offloader == null) return;
+      if (offloader.interruptedByLinkLoss) {
+        // The link dropped mid-download: make sure the pendant streams live
+        // again even if no new download starts.
+        Logger.info('RecordingController: a backlog download was cut by the link loss; '
+            'switching the pendant back to live');
+        await _liveBurstBoundary();
+        await conn.enableRealTimeMode();
+      }
+      if (autoOffload.value) await offloader.offload(reason: 'reconnect');
+    });
+  }
+
+  void _scheduleOffload(String reason) {
+    _offloadTimer?.cancel();
+    _offloadTimer = Timer(offloadDelay, () => _offloader?.offload(reason: reason));
   }
 
   void _onLiveFrame(List<int> bytes) {
@@ -125,11 +209,29 @@ class RecordingController {
       return;
     }
     factory.liveBurst(packets, receivedAtMs: _liveBurstArrivalMs).forEach(_ingest);
+    final boundary = _burstBoundary;
+    _burstBoundary = null;
+    boundary?.complete();
   }
+
+  /// Completes right after the next live payload has been fully received (or
+  /// after 3 s without live audio). Omi's mode switches clear its fragment
+  /// buffer, which would drop a live payload still being reassembled, so
+  /// switches wait for this: payloads arrive about every 1.5 s, all at once.
+  Future<void> _liveBurstBoundary() =>
+      (_burstBoundary ??= Completer<void>()).future.timeout(const Duration(seconds: 3), onTimeout: () {});
 
   void _logLiveStats() {
     final stats = _frames?.takeLiveStats();
     if (stats != null) Logger.info('RecordingController: live delivery, last minute: $stats');
+  }
+
+  void _logStorageStatus() {
+    if (_offloader?.isRunning ?? true) return; // the offload logs it
+    pendantStorageStatus().catchError((Object e, StackTrace st) {
+      Logger.warning('RecordingController: periodic storage status failed: $e');
+      return null;
+    });
   }
 
   void _onFlashPage(Map<String, dynamic> page) {
@@ -138,37 +240,52 @@ class RecordingController {
       receivedAtMs: DateTime.now().millisecondsSinceEpoch,
     );
     frames.forEach(_ingest);
+    // After the frames are queued for writing: the offloader frees a page
+    // only once a later flush has completed.
+    _offloader?.onPage(page['index'] as int?);
   }
 
   void _ingest(AudioFrame frame) {
     bytesReceived.value += frame.bytes.length;
     framesReceived.value += 1;
+    final store = _store;
+    if (store == null) {
+      _writeFailures++;
+      Logger.error('RecordingController: frame arrived after the store closed; not stored: $frame');
+      return;
+    }
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (nowMs >= _nextDayCheckMs) _rollOverToToday(store, DateTime.fromMillisecondsSinceEpoch(nowMs));
     // Persist losslessly; never silently swallow a write error.
-    _store?.append(frame).catchError((Object e, StackTrace st) {
+    store.append(frame).catchError((Object e, StackTrace st) {
+      _writeFailures++;
       Logger.error('RecordingController: RecordingStore.append FAILED for $frame: $e\n$st');
       status.value = 'WRITE ERROR: $e';
     });
   }
 
-  /// LimitlessDeviceConnection (Omi, verbatim) also keeps every received flash
-  /// page in an internal list until its consumer calls
-  /// `extractFramesWithSessionInfo()` — Omi polls that; we take pages from
-  /// `getFlashPageStream()` instead (per-page timestamps), so without draining
-  /// that list holds the entire backlog in RAM.
-  ///
-  /// Every page in the list was already delivered on the stream (and written
-  /// to disk) — both happen together in `_handleStorageBuffer`, and the stream
-  /// listener runs before this timer — so the returned frames are discarded.
-  /// Only called in batch mode: in real-time mode the same method consumes a
-  /// different buffer (see docs/ble-protocol.md, open question 6).
-  void _drainBatchPages() {
-    final conn = _conn;
-    if (conn == null || !conn.isBatchMode) return;
-    final drained = conn.extractFramesWithSessionInfo();
-    if (drained == null) return;
-    Logger.debug('RecordingController: drained batch buffer — '
-        '${(drained['opus_frames'] as List).length} frames already stored, '
-        'max page index ${drained['max_index']} (not ACKed yet: open question 1)');
+  /// One file per local day of arrival: the first frame after midnight starts
+  /// the new day's session. Frames before it stay in the old day, in order.
+  void _rollOverToToday(RecordingStore store, DateTime now) {
+    _nextDayCheckMs = _startOfNextDayMs(now);
+    final today = RecordingStore.dayId(now);
+    if (store.session == null || store.session!.id == today) return;
+    store.rollTo(today).then((s) {
+      sessionDir.value = s.dir;
+    }, onError: (Object e, StackTrace st) {
+      Logger.error('RecordingController: rollover to $today failed, still recording into '
+          '${store.session?.id}; retrying in a minute: $e\n$st');
+      _nextDayCheckMs = DateTime.now().millisecondsSinceEpoch + 60000;
+    });
+  }
+
+  static int _startOfNextDayMs(DateTime t) => DateTime(t.year, t.month, t.day + 1).millisecondsSinceEpoch;
+
+  Future<int> _flushAndCountWriteFailures() async {
+    final store = _store;
+    if (store == null) throw StateError('the recording store is closed');
+    await store.flush();
+    return _writeFailures;
   }
 
   /// The pendant's flash storage (oldest/newest page, free/total pages,
@@ -178,28 +295,63 @@ class RecordingController {
     final conn = _conn;
     if (conn == null) return null;
     final status = await conn.getStorageStatus();
-    Logger.info('RecordingController: pendant storage status $status');
+    Logger.info('RecordingController: pendant storage: ${BacklogOffloader.describeStatus(status)}');
     return status;
   }
 
-  /// M1: pull the pendant's offloaded backlog (flash pages) over BLE.
+  /// "Pull backlog": download the pendant's stored pages now, then return to
+  /// live. Frees saved pages only if auto-offload is on.
   Future<void> startBacklogSync() async {
-    backlogSyncing.value = true;
-    await _conn?.enableBatchMode();
+    final offloader = _offloader;
+    if (offloader == null) {
+      Logger.warning('RecordingController: Pull backlog: not connected');
+      return;
+    }
+    _offloadTimer?.cancel();
+    await offloader.offload(reason: 'Pull backlog button', manual: true);
   }
 
-  /// Return to live streaming.
+  /// "Live mode": stop a running download and return to live streaming.
   Future<void> stopBacklogSync() async {
-    _drainBatchPages();
-    await _conn?.enableRealTimeMode();
-    backlogSyncing.value = false;
+    final offloader = _offloader;
+    _offloadTimer?.cancel();
+    if (offloader != null && offloader.isRunning) {
+      offloader.cancel();
+      return; // the offloader switches back to live at its next tick
+    }
+    final conn = _conn;
+    if (conn != null && conn.isBatchMode) await conn.enableRealTimeMode();
+  }
+
+  Future<void> setAutoOffload(bool on) async {
+    autoOffload.value = on;
+    _offloader?.freePages = on;
+    Logger.info('RecordingController: auto-offload switched ${on ? 'on' : 'off'}');
+    final settings = _settings;
+    if (settings != null) {
+      settings.autoOffload = on;
+      try {
+        await settings.save();
+      } catch (e, st) {
+        Logger.error('RecordingController: saving settings failed: $e\n$st');
+      }
+    }
+    if (on && _capturing && connectionState.value == DeviceConnectionState.connected) {
+      _scheduleOffload('auto-offload switched on');
+    }
   }
 
   Future<void> disconnect() async {
-    _batchDrainTimer?.cancel();
-    _batchDrainTimer = null;
+    _capturing = false;
+    _linkDropped = false;
     _liveStatsTimer?.cancel();
     _liveStatsTimer = null;
+    _storageStatusTimer?.cancel();
+    _storageStatusTimer = null;
+    _offloadTimer?.cancel();
+    _offloadTimer = null;
+    _offloader?.dispose();
+    _offloader = null;
     await _audioSub?.cancel();
     await _flashSub?.cancel();
     _audioSub = null;
@@ -219,21 +371,66 @@ class RecordingController {
     await _transport?.dispose();
     _conn = null;
     _transport = null;
+    _store = null;
     _frames = null;
-    backlogSyncing.value = false;
+    backlog.value = null;
     status.value = 'idle';
     connectionState.value = DeviceConnectionState.disconnected;
   }
 
   void dispose() {
-    _batchDrainTimer?.cancel();
     _liveStatsTimer?.cancel();
+    _storageStatusTimer?.cancel();
+    _offloadTimer?.cancel();
+    _offloader?.dispose();
     connectionState.dispose();
     bytesReceived.dispose();
     framesReceived.dispose();
     batteryLevel.dispose();
-    backlogSyncing.dispose();
+    backlog.dispose();
+    autoOffload.dispose();
     sessionDir.dispose();
     status.dispose();
+  }
+}
+
+/// [BacklogPendant] over Omi's verbatim `LimitlessDeviceConnection`.
+class _LimitlessBacklog implements BacklogPendant {
+  final LimitlessDeviceConnection conn;
+  final Future<void> Function() liveBurstBoundary;
+  _LimitlessBacklog(this.conn, this.liveBurstBoundary);
+
+  @override
+  Future<Map<String, int>?> storageStatus() => conn.getStorageStatus();
+
+  @override
+  Future<bool> startDownload() async {
+    // Switch between live payloads, not in the middle of one.
+    await liveBurstBoundary();
+    await conn.enableBatchMode();
+    return conn.isBatchMode;
+  }
+
+  @override
+  Future<void> stopDownload() => conn.enableRealTimeMode();
+
+  /// Omi's class also keeps every page it delivered in a list until its
+  /// consumer calls `extractFramesWithSessionInfo()`. Those pages were
+  /// delivered on the page stream (and written) before this runs, so the
+  /// returned frames are discarded. Batch mode only: in real-time mode the
+  /// same method consumes a different buffer (ble-protocol.md, open question 6).
+  @override
+  void releaseDownloadedPages() {
+    if (!conn.isBatchMode) return;
+    final drained = conn.extractFramesWithSessionInfo();
+    if (drained == null) return;
+    Logger.debug('RecordingController: released ${(drained['opus_frames'] as List).length} '
+        'already-stored backlog frames from memory (max page index ${drained['max_index']})');
+  }
+
+  @override
+  Future<void> acknowledge(int upToIndex) async {
+    Logger.info('RecordingController: pages up to $upToIndex are saved; telling the pendant (ACK)');
+    await conn.acknowledgeProcessedData(upToIndex);
   }
 }

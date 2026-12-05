@@ -136,18 +136,63 @@ From the first Export & check report (no log yet):
    (`_handleTransportReconnected`), so audio keeps flowing into the **same**
    session file.
 
-Pulling the backlog after a reconnect is still manual ("Pull backlog") until
-open question 1 (ACK) is answered on-device.
+After a reconnect the backlog is pulled automatically when **auto-offload** is
+on (next section). If the link dropped in the middle of a download, the app first
+switches the pendant back to real-time mode.
+
+## Backlog offload and ACK (implemented 2026-12, ⚠️ not yet seen on the device)
+
+`BacklogOffloader` (`app/lib/recording/backlog_offloader.dart`) runs after each
+connect and reconnect (5 s after, so the handshake goes first), when the user
+taps **Pull backlog**, and when auto-offload is switched on.
+
+**What Omi's code tells us** (verbatim class, not guessed):
+- `getStorageStatus()` sends GetDeviceStatus (field 21) and parses
+  `oldest_flash_page`, `newest_flash_page`, `current_storage_session`,
+  `free_capture_pages`, `total_capture_pages`. Omi counts the pages waiting as
+  `newest − oldest + 1` (`getFlashPageCount`).
+- In batch mode every delivered page carries an `index` (storage buffer field 5).
+  `extractFramesWithSessionInfo()` returns the highest one as `max_index` with
+  the comments "Track the highest index for ACK" and "still return maxIndex so
+  ACK can advance" (also for diagnostic pages). `acknowledgeProcessedData(index)`
+  sends it (field 7, int32 field 1).
+- The download command (`_encodeDownloadFlashPages`) has no start-page field:
+  the pendant decides where a download starts. Our first device run started at
+  pages from June, so without an ACK every download starts at the oldest page.
+
+**What the app does:**
+1. Reads the storage status. Automatic offloads skip if it doesn't answer or
+   nothing is waiting; the button downloads anyway.
+2. Switches to batch mode and collects the pages (each one is written to the
+   day's file as it arrives, as before).
+3. Every 2 s, if auto-offload is on, ACKs up to the highest page `h` such that
+   - every page from the status's `oldest_flash_page` to `h` arrived (a page lost
+     in transit or that failed to parse leaves a hole; the ACK stops before it,
+     so the pendant keeps that page and sends it again next round),
+   - the recording was fsynced after those pages were queued, and no frame
+     write failed since the round started.
+   Anything unexpected stops ACKs for the round and is logged: no storage
+   status, the first page's index differing from `oldest_flash_page`, a page
+   without an index.
+4. Ends the round when the page that was newest at the start has arrived, when
+   no page has come for 15 s (20 s at the start), or after 3 minutes, then
+   switches back to real-time mode (`enableRealTimeMode`).
+5. With ACKs on, it runs another round (up to 10) after 5 s of live streaming
+   if the oldest page moved forward and the number of waiting pages shrank.
+   If an ACK doesn't move the oldest page, it stops and logs it (open
+   question 1).
+
+Auto-offload is **off by default** (`settings.json`): freed pages exist only on
+the phone afterwards, and uninstalling the app deletes them (see
+`decisions.md`). With it off, **Pull backlog** downloads once without ACKing.
 
 ## Open questions / device-discovery TODOs
 
-1. ⚠️ **Batch-download ACK.** Omi tracks `_highestReceivedIndex` /
-   `_lastAcknowledgedIndex` and has `acknowledgeProcessedData(index)`
-   (`_encodeAcknowledgeProcessedData`, field 7). When/whether the pendant
-   requires ACKs to advance the backlog download is unconfirmed. Wire this in M1
-   once observed on-device.
-   The app now logs the highest page `index` it has drained during a batch
-   download (`RecordingController._drainBatchPages`) — use it when testing ACKs.
+1. ⚠️ **Batch-download ACK.** Implemented as above, from Omi's code. To confirm
+   on the device: after an offload, does `oldest_flash_page` move forward (the
+   log prints the status before and after each round)? Does the next download
+   start at the first un-ACKed page? Do page `index` values number the same way
+   as `oldest_flash_page`/`newest_flash_page` (the log warns if not)?
 2. ⚠️ **Per-frame live timestamps.** Live frames run on a phone-side continuous
    clock anchored to arrival (bursts end at their arrival time), and live and
    backlog frames have different ids, so if the pendant's
@@ -172,3 +217,11 @@ open question 1 (ACK) is answered on-device.
    draining would consume them. On-device: check whether this happens at all. If
    it does, the buffer grows and those bytes are not recorded, so decide
    how to handle them.
+7. ⚠️ **Does the pendant keep recording during a download, and while
+   streaming live?** The live stream pauses during a download. The offloader
+   logs `the pendant stored N new pages during round n`; N > 0 means the
+   download's live hole comes back as backlog in the next round. The storage
+   status is also logged every 15 minutes while connected: if
+   `newest_flash_page` climbs while live audio streams, the pendant stores
+   everything, its flash fills between offloads, and offloading would repeat
+   audio we already have live (open question 2).

@@ -50,32 +50,58 @@ Typical signs:
 
 ## 3. M1: reconnect + backlog (the important one)
 
-1. Connected and recording, note the time. Walk out of Bluetooth range (or put
-   the phone in another room) for **2–3 minutes while talking** near the pendant.
-2. Come back. Within ~30 s, Connection returns to `connected` on its own (no
-   tap needed) and frames climb again.
-3. **⋮ → Pendant storage**: note the numbers (used pages = backlog waiting).
-4. Tap **Pull backlog**. Frames climb while the pendant offloads. When they
-   stop, tap **Live mode**. The pendant pauses live streaming during a
-   download, so expect a live gap for that time. The download is oldest-first:
-   the first pull may bring back weeks-old recordings (shown with their dates
-   in the report) before it reaches today's audio.
-5. **Pendant storage** again: has "used pages" dropped? (Tells us whether the
-   pendant frees pages without an ACK: open question 1.)
-6. **Export & check → Last 10 minutes** (or **Last hour**). Read:
+### 3a. First offload (once)
+
+The pendant still holds old recordings (the first run found pages from June).
+**Auto-offload** downloads them and then frees them on the pendant, so
+afterwards they exist only on the phone.
+
+1. Connected and recording. **⋮ → Pendant storage**: note the numbers.
+2. Turn on **Auto-offload pendant** and confirm. The **Backlog** row shows the
+   progress (`round 1: 120 pages of 900, freed to 1219`).
+   - Live streaming pauses during a round. Rounds last up to 3 minutes, with
+     5 s of live in between, up to 10 rounds. Whatever is left comes with the
+     next connect.
+3. When Backlog shows `idle`: **⋮ → Pendant storage** again. The oldest page
+   should have moved forward (the pendant freed what the phone saved).
+   If not, the log says `did not move the oldest page`: send the log (open
+   question 1).
+4. **Export & check → Whole session**. The old recordings show with their
+   dates. **Share** the .ogg if you want to keep them: the pendant no longer
+   has them, and uninstalling the app deletes the phone's copy.
+
+### 3b. Reconnect
+
+1. Connected and recording, auto-offload on, note the time. Walk out of
+   Bluetooth range (or put the phone in another room) for **2–3 minutes while
+   talking** near the pendant.
+2. Come back. Within ~30 s Connection returns to `connected` on its own. About
+   5 s later Backlog shows a round running, then `idle` again. No buttons.
+3. **Export & check → Last 10 minutes** (or **Last hour**). Read:
    - **Gaps**: ideally 0. A gap at the time you walked away means the backlog
      did not cover it.
    - **Backlog duplicating live audio**: frames the pendant re-sent although we
      had them live (open question 2). Not data loss, but it plays twice.
    - **Unaccounted**: ≈ 0 is good; clearly negative means dropped frames.
-7. **Play** and seek to the time you walked away: speech should continue with no
+4. **Play** and seek to the time you walked away: speech should continue with no
    repeat, jump or click.
 
-## 4. M1: app restart
+**Without auto-offload**, **Pull backlog** runs one download and returns to
+live by itself. Nothing is freed, so every pull starts again at the oldest
+page. **Live mode** stops a running download.
+
+**In the log** (⋮ → Recent log), lines starting with `BacklogOffloader` show
+each round: pages received, what was freed, and `the pendant stored N new pages
+during round 1`. That number tells us whether the pendant keeps recording while
+it sends its backlog.
+
+## 4. M1: app restart and midnight
 
 1. Swipe the app away (or reboot), reopen, **Connect** again.
 2. "Session" shows the **same** path as before (one recording per day), and a
    later export covers audio from before and after the restart.
+3. Optional: leave it recording past midnight. "Session" switches to the new
+   date by itself, and the log says `rolled over from <yesterday> to <today>`.
 
 ## What to send back
 
@@ -93,3 +119,4 @@ App-private storage (`/data/data/com.pendalt.pendant_lifelog/app_flutter/`):
 | `sessions/<yyyy-MM-dd>/index.jsonl` | One line per frame: offset, length, timestamp, source, id |
 | `exports/<day>-<window>.ogg` | Playable exports (safe to delete; re-export any time) |
 | `logs/capture-<yyyy-MM-dd>.log` | App log, kept 7 days |
+| `settings.json` | The auto-offload switch |

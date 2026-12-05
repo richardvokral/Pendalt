@@ -90,12 +90,68 @@ class RecordingStore {
       '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
 
   /// Open (or resume) a session. Defaults to today's session.
+  ///
+  /// Like every file operation here it runs in the store's serial queue, and
+  /// the session counts as open as soon as this is called: frames appended
+  /// right after it go to this session, in order.
   Future<RecordingSession> startSession({String? id}) async {
     if (_session != null) throw StateError('A session is already open: ${_session!.id}');
-    final sid = id ?? dayId(DateTime.now());
-    final dir = Directory(p.join(baseDir.path, 'sessions', sid));
-    await dir.create(recursive: true);
-    final session = RecordingSession.forDir(dir.path);
+    final session = _sessionFor(id ?? dayId(DateTime.now()));
+    _session = session;
+    _syncTimer = Timer.periodic(syncInterval, (_) => _syncQuietly());
+    try {
+      await _queue.run(() => _openFiles(session));
+    } catch (_) {
+      if (identical(_session, session)) {
+        _session = null;
+        _syncTimer?.cancel();
+        _syncTimer = null;
+      }
+      rethrow;
+    }
+    return session;
+  }
+
+  /// Switch to session [id] (the next day, at midnight) without losing or
+  /// misplacing a frame: frames appended before this call are written to the
+  /// old session, frames appended after it to the new one. The old session's
+  /// files are fsynced and closed first.
+  Future<RecordingSession> rollTo(String id) async {
+    final old = _session;
+    if (old == null) throw StateError('RecordingStore.rollTo($id): no open session');
+    if (old.id == id) return old;
+    final next = _sessionFor(id);
+    _session = next;
+    await _queue.run(() async {
+      try {
+        await _closeFiles();
+      } catch (e, st) {
+        // The old day's last frames were already handed to the OS; only the
+        // final fsync/close failed. Log it and keep recording into the new day.
+        Logger.error('RecordingStore: closing session ${old.id} at rollover failed: $e\n$st');
+      }
+      try {
+        await _openFiles(next);
+      } catch (e) {
+        // Keep recording somewhere: back to the old day's files (append mode,
+        // nothing is overwritten). The caller retries the rollover later.
+        if (!identical(_session, next)) rethrow; // closed meanwhile
+        Logger.error('RecordingStore: cannot open $id at rollover ($e); continuing in ${old.id}');
+        _session = old;
+        await _openFiles(old);
+        rethrow;
+      }
+    });
+    Logger.info('RecordingStore: rolled over from ${old.id} to $id');
+    return next;
+  }
+
+  RecordingSession _sessionFor(String id) => RecordingSession.forDir(p.join(baseDir.path, 'sessions', id));
+
+  /// Opens [session]'s files. Runs inside the queue.
+  Future<void> _openFiles(RecordingSession session) async {
+    final sid = session.id;
+    await Directory(session.dir).create(recursive: true);
     final indexFile = File(session.indexPath);
 
     // A crash can cut the last index line short; make sure the next line starts
@@ -121,11 +177,23 @@ class RecordingStore {
     _audio = audio;
     _index = index;
     _frameCount = 0;
-    _session = session;
-    _syncTimer = Timer.periodic(syncInterval, (_) => _syncQuietly());
     Logger.info('RecordingStore: session $sid open, audio.bin at $_byteOffset bytes'
         '${_byteOffset > 0 ? ' (resumed)' : ''}');
-    return session;
+  }
+
+  /// Fsyncs and closes the open files, if any. Runs inside the queue.
+  Future<void> _closeFiles() async {
+    final audio = _audio;
+    final index = _index;
+    _audio = null;
+    _index = null;
+    try {
+      await audio?.flush();
+      await index?.flush();
+    } finally {
+      await audio?.close();
+      await index?.close();
+    }
   }
 
   static Future<bool> _endsWithoutNewline(File f) async {
@@ -144,12 +212,19 @@ class RecordingStore {
   /// Append one frame losslessly. The returned future fails if THIS frame could
   /// not be written; later frames are still written.
   Future<void> append(AudioFrame frame) {
-    final audio = _audio;
-    final index = _index;
-    if (audio == null || index == null) {
+    if (_session == null) {
       return Future.error(StateError('RecordingStore.append: no open session (dropped $frame)'));
     }
-    return _queue.run(() => _write(audio, index, frame));
+    // The files are looked up when the write runs, not now: a rollover or
+    // close queued earlier must take effect first (queue order = call order).
+    return _queue.run(() {
+      final audio = _audio;
+      final index = _index;
+      if (audio == null || index == null) {
+        throw StateError('RecordingStore.append: session files are not open (dropped $frame)');
+      }
+      return _write(audio, index, frame);
+    });
   }
 
   Future<void> _write(RandomAccessFile audio, RandomAccessFile index, AudioFrame frame) async {
@@ -191,24 +266,14 @@ class RecordingStore {
     });
   }
 
+  /// Close the session. Frames appended before this call are still written;
+  /// appends after it fail.
   Future<void> close() async {
     _syncTimer?.cancel();
     _syncTimer = null;
-    final audio = _audio;
-    final index = _index;
-    _audio = null;
-    _index = null;
+    if (_session == null) return;
     _session = null;
-    if (audio == null || index == null) return;
-    await _queue.run(() async {
-      try {
-        await audio.flush();
-        await index.flush();
-      } finally {
-        await audio.close();
-        await index.close();
-      }
-    });
+    await _queue.run(_closeFiles);
   }
 
   /// The most recently written session under [baseDir], or null.

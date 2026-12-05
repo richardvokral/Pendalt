@@ -149,7 +149,8 @@ lib/
 docs/
 ├── ble-protocol.md # write the discovered UUIDs / handshake / codec / backlog mechanics here
 ├── decisions.md    # short log of non-obvious choices
-└── device-testing.md # M0/M1 on-phone test checklist (export/play/share, no adb)
+├── device-testing.md # M0/M1 on-phone test checklist (export/play/share, no adb)
+└── asr-plan.md     # LATER: transcription/summary/storage plan (not built)
 ```
 
 A minimal **debug screen** (connection state, battery, bytes-received counter, start/stop, "play last session") is allowed in M0–M1 — it's a test harness, not the product UI.

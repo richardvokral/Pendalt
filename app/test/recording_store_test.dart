@@ -137,6 +137,76 @@ void main() {
       await expectLater(store.append(frame(1, [1])), throwsStateError);
     });
 
+    test('rollover at midnight: frames before the call go to the old day, after it to the new', () async {
+      final store = RecordingStore(tmp);
+      final d1 = await store.startSession(id: '2026-12-05');
+      // No awaits between the calls: order of calls alone decides the day.
+      final writes = <Future<void>>[for (var i = 0; i < 50; i++) store.append(frame(i, [i]))];
+      final roll = store.rollTo('2026-12-06');
+      expect(store.session!.id, '2026-12-06', reason: 'the new day is current at once');
+      writes.addAll([for (var i = 50; i < 100; i++) store.append(frame(i, [i, i]))]);
+      final d2 = await roll;
+      await Future.wait(writes);
+      await store.close();
+
+      final c1 = await RecordingStore.readSession(d1);
+      final c2 = await RecordingStore.readSession(d2);
+      expect([for (final f in c1.frames) f.timestampMs], List.generate(50, (i) => i));
+      expect([for (final f in c2.frames) f.timestampMs], List.generate(50, (i) => 50 + i));
+      expect(c2.frames.first.bytes, [50, 50], reason: 'offsets restart at 0 in the new file');
+      expect((c1.skippedIndexLines, c1.unindexedBytes, c2.skippedIndexLines, c2.unindexedBytes), (0, 0, 0, 0));
+      expect(File(d1.audioPath).lengthSync(), 50);
+      expect(File(d2.audioPath).lengthSync(), 100);
+    });
+
+    test('rollover into a day that already has audio appends to it', () async {
+      await write('d2', [frame(1, [1, 2])]);
+      final store = RecordingStore(tmp);
+      await store.startSession(id: 'd1');
+      final d2 = await store.rollTo('d2');
+      expect(store.bytesWritten, 2);
+      await store.append(frame(2, [3]));
+      await store.close();
+      final c = await RecordingStore.readSession(d2);
+      expect([for (final f in c.frames) f.bytes.toList()], [
+        [1, 2],
+        [3],
+      ]);
+    });
+
+    test('rollover to the current day is a no-op', () async {
+      final store = RecordingStore(tmp);
+      final s = await store.startSession(id: 'd1');
+      expect(await store.rollTo('d1'), same(s));
+      await store.close();
+    });
+
+    test('a failed rollover keeps recording in the old day', () async {
+      // A file where the new day's directory should go makes the open fail.
+      File('${tmp.path}/sessions/bad').createSync(recursive: true);
+      final store = RecordingStore(tmp);
+      final d1 = await store.startSession(id: 'd1');
+      final roll = store.rollTo('bad');
+      final late = store.append(frame(1, [1])); // queued behind the failing roll
+      await expectLater(roll, throwsA(isA<FileSystemException>()));
+      await late;
+      expect(store.session!.id, 'd1');
+      await store.append(frame(2, [2]));
+      await store.close();
+      expect([for (final f in (await RecordingStore.readSession(d1)).frames) f.timestampMs], [1, 2]);
+    });
+
+    test('close still writes frames appended just before it', () async {
+      final store = RecordingStore(tmp);
+      final s = await store.startSession(id: 'x');
+      final writes = [for (var i = 0; i < 20; i++) store.append(frame(i, [i]))];
+      final closed = store.close();
+      await expectLater(store.append(frame(99, [9])), throwsStateError);
+      await Future.wait(writes);
+      await closed;
+      expect((await RecordingStore.readSession(s)).frames.length, 20);
+    });
+
     test('many concurrent appends keep offsets consistent', () async {
       final store = RecordingStore(tmp);
       final s = await store.startSession(id: 'burst');

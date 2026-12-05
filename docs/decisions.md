@@ -66,7 +66,7 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   keeps a whole-session `FrameStitcher` (it held every frame's bytes just for a
   counter). The merged timeline is built from the stored index on demand.
   During a backlog download the controller also drains Omi's internal
-  `_completedFlashPages` list every 5 s via `extractFramesWithSessionInfo()`,
+  `_completedFlashPages` list every 2 s via `extractFramesWithSessionInfo()`,
   which Omi's own consumer does by polling. Those frames are already on disk via
   the page stream, so the drained copy is discarded. Omi's file is not edited.
 - **APKs are built by GitHub Actions** (`.github/workflows/android.yml`,
@@ -129,6 +129,49 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   than the Opus audio itself. Fine for M1. Before months of daily use, move it
   to a compact binary or SQLite index (CLAUDE.md's plan).
 
+## M1 completion: automatic backlog offload, midnight rollover (2026-12)
+
+- **The backlog is pulled automatically** after every connect and reconnect
+  (`BacklogOffloader`; protocol details in `ble-protocol.md`). This is the M1
+  "reconnect merges live + backlog" requirement without buttons. The pendant
+  pauses live streaming during a download, so downloads run in rounds of at
+  most 3 minutes with live in between.
+- **ACK = freeing pages on the pendant, so it is guarded.** Omi's class makes
+  clear that its consumer ACKs the highest delivered page index after
+  processing. Without the ACK every download restarts at the oldest page, so a
+  reconnect's backlog is never reached. The app ACKs only pages that are
+  provably on the phone: a gap-free run of page indexes starting at the
+  pendant's `oldest_flash_page`, fsynced, with no failed frame write since the
+  round began. Anything unexpected stops ACKs and is logged, and the pendant
+  keeps those pages. The rules are unit-tested with a scripted pendant (lost
+  page, write failure, ACK that frees nothing, foreign page numbering, link
+  loss, cancel, time limit).
+- **Auto-offload is off by default** and needs a confirmation. Freed pages
+  exist only on the phone. Until the signing secrets are set, every new CI
+  build must be installed fresh, which deletes the app's data. The first
+  offload also downloads months-old recordings from the pendant (June 2026 in
+  the first run) that the user may want to keep. With the switch off, "Pull
+  backlog" still downloads (one round, no ACK) and returns to live by itself.
+- **Follow-up rounds stop when the waiting pages stop shrinking.** Pages the
+  pendant stores during a download are fetched by the next round, but each
+  round also records new pages. The last few are left for the next offload
+  rather than looping.
+- **No periodic offload while connected (yet).** If the pendant also stores
+  audio while streaming live (open question 7), a periodic offload would
+  record that audio twice. The storage status is logged every 15 minutes
+  instead, to find out first.
+- **Mode switches wait for a live-payload boundary.** Omi's `enableBatchMode`
+  and `disableBatchMode` clear the fragment buffer. A live payload (~1.5 s of
+  audio) caught half-reassembled would be dropped, so the app switches right
+  after a live burst completes (or after 3 s without live audio).
+- **Midnight rollover.** The first frame that arrives after local midnight
+  switches the store to the new day (`RecordingStore.rollTo`). Every file
+  operation (open, append, roll, close) now runs in the store's serial queue
+  and looks up the open files when it runs, so frames appended before the
+  switch land in the old day and frames after it in the new day, with none lost
+  (tested without awaits between calls). If the new day can't be opened,
+  recording continues in the old day and the switch is retried a minute later.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -145,10 +188,11 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 
 - ✅ On the real pendant (2026-12-05): connect, handshake, live + backlog audio,
   0 invalid Opus packets. See "Observed on the real device" in ble-protocol.md.
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (88 tests):
+- ✅ In-container: `flutter analyze` clean; `flutter test` green (110 tests):
   stitcher, segmenter, frame factory (multi-page backlog), store (resume,
-  crash-damaged index, concurrent appends), Ogg writer (CRC, lacing,
-  round-trip), exporter + continuity report, ffmpeg decode equality, reconnect
-  backoff, release-mode logging, log file. The release APK builds.
+  crash-damaged index, concurrent appends, midnight rollover), Ogg writer (CRC,
+  lacing, round-trip), exporter + continuity report, ffmpeg decode equality,
+  reconnect backoff, backlog offload + ACK rules, settings, release-mode
+  logging, log file. The release APK builds.
 - ⛔ Device-dependent (real phone; BLE can't run in CI/emulator): M0 and M1 —
   follow `docs/device-testing.md`.
