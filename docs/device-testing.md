@@ -55,8 +55,11 @@ Typical signs:
 2. Come back. Within ~30 s, Connection returns to `connected` on its own (no
    tap needed) and frames climb again.
 3. **⋮ → Pendant storage**: note the numbers (used pages = backlog waiting).
-4. Tap **Pull backlog**. Frames climb fast while the pendant offloads. When
-   they slow down again, tap **Live mode**.
+4. Tap **Pull backlog**. Frames climb while the pendant offloads. When they
+   stop, tap **Live mode**. The pendant pauses live streaming during a
+   download, so expect a live gap for that time. The download is oldest-first:
+   the first pull may bring back weeks-old recordings (shown with their dates
+   in the report) before it reaches today's audio.
 5. **Pendant storage** again: has "used pages" dropped? (Tells us whether the
    pendant frees pages without an ACK: open question 1.)
 6. **Export & check → Last 10 minutes** (or **Last hour**). Read:

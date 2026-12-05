@@ -115,6 +115,29 @@ void main() {
       expect(s.totalGapMs, 29 * 4980);
     });
 
+    test('report shows dates when old backlog and today\'s live share a session', () {
+      // The first device report: backlog pages recorded in June, live in December.
+      final june = DateTime(2026, 6, 7, 23, 11, 37).millisecondsSinceEpoch;
+      final dec = DateTime(2026, 12, 5, 8, 49, 9).millisecondsSinceEpoch;
+      final timeline = FrameStitcher.stitch([...run(june, 50, src: FrameSource.backlog), ...run(dec, 50)]);
+      final r = ExportReport(
+        sessionId: '2026-12-05',
+        outputPath: '/x/2026-12-05-full.ogg',
+        outputBytes: 1024,
+        fromMs: null,
+        storedFrames: 100,
+        stats: ContinuityStats.of(timeline),
+        conversations: 2,
+        conversationGap: const Duration(seconds: 30),
+        skippedIndexLines: 0,
+        unindexedBytes: 0,
+      );
+      final text = r.summary();
+      expect(text, contains('2026-06-07 23:11:37 → 2026-12-05 08:49:10'));
+      expect(text, contains('180d '));
+      expect(text, contains('  2026-06-07 23:11:38  180d '));
+    });
+
     test('empty timeline', () {
       final s = statsOf(const []);
       expect((s.frames, s.spanMs, s.firstMs, s.gapCount), (0, 0, null, 0));
@@ -135,13 +158,21 @@ void main() {
       expect(packets.length, greaterThan(90));
       final store = RecordingStore(tmp);
       final session = await store.startSession(id: '2026-12-04');
-      final ff = FrameFactory(streamEpochMs: 1);
-      for (var i = 0; i < 40; i++) {
-        await store.append(ff.live(packets[i], receivedAtMs: t0 + i * 20));
+      // The fixture is only 2 s, so the simulated outage is 0.6 s; real
+      // reconnects take longer than the default 1 s live-clock tolerance.
+      final ff = FrameFactory(streamEpochMs: 1, maxLiveLagMs: 200);
+      // Live arrives in bursts of 5 frames, each when its audio is complete.
+      Future<void> live(int from, int to) async {
+        for (var k = from; k < to; k += 5) {
+          final end = k + 5 < to ? k + 5 : to;
+          for (final f in ff.liveBurst(packets.sublist(k, end), receivedAtMs: t0 + end * 20)) {
+            await store.append(f);
+          }
+        }
       }
-      for (var i = 70; i < packets.length; i++) {
-        await store.append(ff.live(packets[i], receivedAtMs: t0 + i * 20));
-      }
+
+      await live(0, 40);
+      await live(70, packets.length);
       Map<String, dynamic> page(int seq, int from, int to) => {
             'opus_frames': [for (var i = from; i < to; i++) packets[i]],
             'timestamp_ms': t0 + from * 20,

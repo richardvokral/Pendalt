@@ -5,6 +5,7 @@ import 'package:pendant_lifelog/recording/audio_frame.dart';
 import 'package:pendant_lifelog/recording/frame_factory.dart';
 import 'package:pendant_lifelog/recording/frame_stitcher.dart';
 import 'package:pendant_lifelog/recording/recording_store.dart';
+import 'package:pendant_lifelog/recording/session_exporter.dart';
 
 const int t0 = 1764800000000; // 2025-12-03, a valid pendant timestamp.
 
@@ -111,6 +112,89 @@ void main() {
     });
   });
 
+  group('FrameFactory.liveBurst (live clock)', () {
+    const pkt = [0xb8, 1, 2]; // CELT WB 20 ms
+    List<List<int>> burst(int n) => List.filled(n, pkt);
+
+    /// What the pendant did on 2026-12-05: ~1.5 s of audio (75 frames) per
+    /// payload, delivered at once when the payload is complete.
+    List<AudioFrame> stream(FrameFactory ff, List<int> arrivals, {int frames = 75}) => [
+          for (final t in arrivals) ...ff.liveBurst(burst(frames), receivedAtMs: t),
+        ];
+
+    test('bursty delivery becomes one continuous timeline (device pattern)', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      final frames = stream(ff, [for (var k = 1; k <= 20; k++) t0 + k * 1500]);
+      // The first burst ENDS at its arrival; every frame follows the previous.
+      expect(timestamps(frames), [for (var i = 0; i < 1500; i++) t0 + i * 20]);
+      final s = ContinuityStats.of(FrameStitcher.stitch(frames));
+      expect((s.gapCount, s.unaccountedMs), (0, 0));
+    });
+
+    test('BLE jitter below the threshold is absorbed: contiguous and in order', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      const jitter = [0, 400, 120, 0, 900, 30, 250, 0, 610, 80];
+      final frames = stream(ff, [for (var k = 0; k < jitter.length; k++) t0 + (k + 1) * 1500 + jitter[k]]);
+      final ts = timestamps(frames);
+      for (var i = 1; i < ts.length; i++) {
+        expect(ts[i] - ts[i - 1], 20, reason: 'frame $i');
+      }
+      final stats = ff.takeLiveStats();
+      expect(stats.reanchors, 1); // the first burst only
+      expect(stats.maxLagMs, 900);
+    });
+
+    test('a real hole (backlog download, reconnect) re-anchors: gap kept, burst ends at arrival', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      final before = stream(ff, [t0 + 1500, t0 + 3000]);
+      // Live paused for ~31 s, as during "Pull backlog" on the device.
+      final after = stream(ff, [t0 + 34500, t0 + 36000]);
+      expect(after.first.timestampMs, t0 + 33000);
+      expect(after.last.timestampMs + 20, t0 + 36000);
+      final s = ContinuityStats.of(FrameStitcher.stitch([...before, ...after]));
+      expect(s.gapCount, 1);
+      expect(s.totalGapMs, 30000);
+      expect(ff.takeLiveStats().maxReanchorMs, 30000);
+    });
+
+    test('a lost burst shows up as a gap instead of shifting later audio', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      final frames = stream(ff, [t0 + 1500, t0 + 3000, /* t0+4500 lost */ t0 + 6000]);
+      expect(frames.last.timestampMs + 20, t0 + 6000);
+      final s = ContinuityStats.of(FrameStitcher.stitch(frames));
+      expect((s.gapCount, s.totalGapMs), (1, 1500));
+    });
+
+    test('a burst that seems early never moves the clock back (no reordering)', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      // The second burst arrives 300 ms before its audio could have ended.
+      final frames = stream(ff, [t0 + 1500, t0 + 2700, t0 + 4500]);
+      final ts = timestamps(frames);
+      for (var i = 1; i < ts.length; i++) {
+        expect(ts[i] - ts[i - 1], 20, reason: 'frame $i');
+      }
+      final st = ff.takeLiveStats();
+      expect((st.maxLeadMs, st.reanchors), (300, 1));
+    });
+
+    test('packet durations come from the Opus TOC (10 ms frames)', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      final f = ff.liveBurst(List.filled(4, [0xb0, 9]), receivedAtMs: t0 + 40);
+      expect(timestamps(f), [t0, t0 + 10, t0 + 20, t0 + 30]);
+    });
+
+    test('delivery statistics describe the bursts and reset when taken', () {
+      final ff = FrameFactory(streamEpochMs: 1);
+      ff.liveBurst(burst(70), receivedAtMs: t0 + 1400);
+      ff.liveBurst(burst(75), receivedAtMs: t0 + 2900);
+      final st = ff.takeLiveStats();
+      expect((st.bursts, st.frames, st.minBurstFrames, st.maxBurstFrames), (2, 145, 70, 75));
+      expect(st.toString(), contains('70-75 per burst'));
+      expect(ff.takeLiveStats().bursts, 0);
+      expect(ff.liveCount, 145);
+    });
+  });
+
   group('RecordingStore round-trip', () {
     late Directory tmp;
     setUp(() async => tmp = await Directory.systemTemp.createTemp('pendalt_store_test'));
@@ -141,7 +225,8 @@ void main() {
 
       final timeline = FrameStitcher.stitch(loaded);
       expect(timeline.length, 6);
-      expect(timestamps(timeline), [t0, t0 + 20, t0 + 40, t0 + 60, t0 + 500, t0 + 500]);
+      // Live frames continue the live clock: the first one ends at arrival.
+      expect(timestamps(timeline), [t0, t0 + 20, t0 + 40, t0 + 60, t0 + 480, t0 + 500]);
     });
   });
 }

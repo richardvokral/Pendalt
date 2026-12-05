@@ -24,6 +24,9 @@ class RecordingController {
   /// How often backlog pages are drained from LimitlessDeviceConnection.
   static const Duration batchDrainInterval = Duration(seconds: 5);
 
+  /// How often live-delivery statistics are logged.
+  static const Duration liveStatsInterval = Duration(minutes: 1);
+
   LimitlessDeviceConnection? _conn;
   FlutterBluePlusTransport? _transport;
   RecordingStore? _store;
@@ -32,6 +35,12 @@ class RecordingController {
   StreamSubscription? _audioSub;
   StreamSubscription? _flashSub;
   Timer? _batchDrainTimer;
+  Timer? _liveStatsTimer;
+
+  // Live frames that arrived in the current event-loop turn (one BLE payload
+  // = one burst); timestamped together by FrameFactory.liveBurst.
+  final List<List<int>> _liveBurst = [];
+  int _liveBurstArrivalMs = 0;
 
   final ValueNotifier<DeviceConnectionState> connectionState =
       ValueNotifier(DeviceConnectionState.disconnected);
@@ -77,6 +86,7 @@ class RecordingController {
       }
       _flashSub = _conn!.getFlashPageStream().listen(_onFlashPage);
       _batchDrainTimer = Timer.periodic(batchDrainInterval, (_) => _drainBatchPages());
+      _liveStatsTimer = Timer.periodic(liveStatsInterval, (_) => _logLiveStats());
     } catch (e, st) {
       Logger.error('RecordingController: connect to $deviceId failed: $e\n$st');
       // Tear everything down so no orphaned link / reconnect loop survives.
@@ -95,7 +105,31 @@ class RecordingController {
   }
 
   void _onLiveFrame(List<int> bytes) {
-    _ingest(_frames!.live(bytes, receivedAtMs: DateTime.now().millisecondsSinceEpoch));
+    if (_liveBurst.isEmpty) {
+      _liveBurstArrivalMs = DateTime.now().millisecondsSinceEpoch;
+      // Runs after every frame of this payload has been delivered (they come
+      // as microtasks of the same event-loop turn).
+      Timer.run(_flushLiveBurst);
+    }
+    _liveBurst.add(bytes);
+  }
+
+  void _flushLiveBurst() {
+    if (_liveBurst.isEmpty) return;
+    final packets = List<List<int>>.of(_liveBurst);
+    _liveBurst.clear();
+    final factory = _frames;
+    if (factory == null) {
+      Logger.error('RecordingController: ${packets.length} live frames arrived after capture '
+          'stopped; not stored');
+      return;
+    }
+    factory.liveBurst(packets, receivedAtMs: _liveBurstArrivalMs).forEach(_ingest);
+  }
+
+  void _logLiveStats() {
+    final stats = _frames?.takeLiveStats();
+    if (stats != null) Logger.info('RecordingController: live delivery, last minute: $stats');
   }
 
   void _onFlashPage(Map<String, dynamic> page) {
@@ -164,10 +198,14 @@ class RecordingController {
   Future<void> disconnect() async {
     _batchDrainTimer?.cancel();
     _batchDrainTimer = null;
+    _liveStatsTimer?.cancel();
+    _liveStatsTimer = null;
     await _audioSub?.cancel();
     await _flashSub?.cancel();
     _audioSub = null;
     _flashSub = null;
+    _flushLiveBurst(); // a burst still waiting for its timer is stored, not lost
+    _logLiveStats();
     try {
       await _conn?.disconnect();
     } catch (e) {
@@ -189,6 +227,7 @@ class RecordingController {
 
   void dispose() {
     _batchDrainTimer?.cancel();
+    _liveStatsTimer?.cancel();
     connectionState.dispose();
     bytesReceived.dispose();
     framesReceived.dispose();

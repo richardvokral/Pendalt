@@ -114,6 +114,17 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   before a crash survive). Kept 7 days. Past 50 MB a day, only warnings and
   errors are written. Uncaught Flutter and async errors are logged. Every log
   starts with the build id (`--dart-define=PENDALT_BUILD=<sha>` from CI).
+- **Live audio runs on a continuous clock** (`FrameFactory.liveBurst`, after the
+  first device run showed ~1.5 s bursts). Frames that arrive in one event-loop
+  turn form a burst. A burst is anchored to END at its arrival time (audio
+  can't arrive before it was recorded), and each frame starts where the
+  previous one ended (Opus TOC durations). The clock jumps forward only when a
+  burst comes > 1 s later than expected (a real hole: reconnect, backlog
+  download, lost audio) and **never moves back**, so live frames can't reorder
+  or interleave among themselves. Smaller delays are BLE jitter and are
+  absorbed. Delivery stats (burst sizes, lag, re-anchors) are logged every
+  minute. The pendant's own page timestamp on real-time payloads would be
+  better still (open question 2), but Omi's class doesn't expose it.
 - ⚠️ **Index size.** `index.jsonl` is ~85 bytes per 20 ms frame, likely more
   than the Opus audio itself. Fine for M1. Before months of daily use, move it
   to a compact binary or SQLite index (CLAUDE.md's plan).
@@ -132,7 +143,9 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 
 ## Verification status
 
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (80 tests):
+- ✅ On the real pendant (2026-12-05): connect, handshake, live + backlog audio,
+  0 invalid Opus packets. See "Observed on the real device" in ble-protocol.md.
+- ✅ In-container: `flutter analyze` clean; `flutter test` green (88 tests):
   stitcher, segmenter, frame factory (multi-page backlog), store (resume,
   crash-damaged index, concurrent appends), Ogg writer (CRC, lacing,
   round-trip), exporter + continuity report, ffmpeg decode equality, reconnect

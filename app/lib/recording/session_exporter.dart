@@ -223,18 +223,23 @@ class ExportReport {
 
   String summary() {
     final s = stats;
+    // Backlog can be weeks old (pages recorded long before this download), so
+    // show dates whenever the timeline is not a single day.
+    final multiDay = s.firstMs != null && date(s.firstMs!) != date(s.endMs!);
+    String at(int ms) => multiDay ? '${date(ms)} ${clock(ms)}' : clock(ms);
     final b = StringBuffer()
-      ..writeln('Session $sessionId${fromMs == null ? '' : ' (from ${clock(fromMs!)})'}')
+      ..writeln('Session $sessionId (audio received that day)'
+          '${fromMs == null ? '' : ', from ${date(fromMs!)} ${clock(fromMs!)}'}')
       ..writeln(s.firstMs == null
           ? 'No audio.'
           : 'Audio ${duration(s.audioMs)} over ${duration(s.spanMs)} '
-              '(${clock(s.firstMs!)} → ${clock(s.endMs!)})')
+              '(${date(s.firstMs!)} ${clock(s.firstMs!)} → ${at(s.endMs!)})')
       ..writeln('Frames ${s.frames} (live ${s.liveFrames}, backlog ${s.backlogFrames}); '
           '$duplicatesDropped duplicates dropped')
       ..writeln('Gaps > ${duration(s.gapThresholdMs)}: ${s.gapCount}'
           '${s.gapCount == 0 ? '' : ', total ${duration(s.totalGapMs)} (skipped in the .ogg)'}');
     for (final g in s.gaps) {
-      b.writeln('  ${clock(g.startMs)}  ${duration(g.lengthMs)}  (${g.before.name} → ${g.after.name})');
+      b.writeln('  ${at(g.startMs)}  ${duration(g.lengthMs)}  (${g.before.name} → ${g.after.name})');
     }
     if (s.gapCount > s.gaps.length) b.writeln('  … ${s.gapCount - s.gaps.length} more');
     b
@@ -256,8 +261,17 @@ class ExportReport {
     return '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
   }
 
+  /// Local calendar date, `yyyy-MM-dd`.
+  static String date(int epochMs) {
+    final t = DateTime.fromMillisecondsSinceEpoch(epochMs);
+    return '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+  }
+
   static String duration(int ms) {
     if (ms < 60000) return '${(ms / 1000).toStringAsFixed(1)} s';
+    if (ms >= 2 * 86400000) {
+      return '${ms ~/ 86400000}d ${(ms ~/ 3600000) % 24}h ${((ms ~/ 60000) % 60).toString().padLeft(2, '0')}m';
+    }
     final h = ms ~/ 3600000;
     final m = (ms ~/ 60000) % 60;
     final sec = (ms ~/ 1000) % 60;

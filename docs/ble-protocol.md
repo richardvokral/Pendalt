@@ -93,6 +93,34 @@ Varint encoding is standard LEB128. (See the verbatim encoders in
   - live: `L<streamEpochMs>:<n>` — a per-stream counter, because byte-identical
     silence frames can arrive in the same millisecond.
 
+## Observed on the real device (first run, 2026-12-05)
+
+From the first Export & check report (no log yet):
+
+- ✅ **Audio path works.** 1905 frames (840 live, 1065 backlog), **0 invalid
+  Opus packets**. Handshake, notifications, fragment reassembly and frame
+  extraction all work against the real pendant.
+- **Live audio comes in bursts**: one payload holds about **1.3–1.5 s of audio
+  (~65–75 frames)** and arrives all at once, ~every 1.5 s. Real-time payloads
+  go through the flash-page parser in Omi's code
+  (`_handleRealTimePayload` → `_extractOpusFramesFromFlashPage`), which fits.
+  Stamping frames with arrival time gave every frame of a burst the same
+  timestamp, so `FrameFactory.liveBurst` now runs live audio on a continuous
+  clock (see decisions.md).
+- **Batch mode pauses the live stream.** During "Pull backlog" no live frames
+  arrived (a 31 s hole, matching the download). The pendant presumably keeps
+  recording to flash meanwhile, so that audio should come back as backlog on a
+  later pull: to confirm.
+- **Flash holds old recordings with their original timestamps.** The first
+  backlog pages were dated **2026-06-07 23:11–23:22** (local), months before
+  the download. So backlog download is oldest-first, and the per-day file
+  `sessions/<day>/` is the day the audio was *received*, not recorded.
+- **Backlog pages are sparse in time**: 21 s of audio over 10 minutes, in
+  clusters separated by 1–5 minute holes. Unknown yet whether the pendant only
+  stores speech (VAD) or the download was cut short.
+- **Backlog transfer looked slow**: ~21 s of audio in the ~31 s the download
+  ran. Needs the log (page indexes, timing) and open question 1 (ACK).
+
 ## Reconnect
 
 `FlutterBluePlusTransport` (our code) handles link loss:
@@ -120,8 +148,9 @@ open question 1 (ACK) is answered on-device.
    once observed on-device.
    The app now logs the highest page `index` it has drained during a batch
    download (`RecordingController._drainBatchPages`) — use it when testing ACKs.
-2. ⚠️ **Per-frame live timestamps.** We currently stamp live frames with arrival
-   time, and live and backlog frames have different ids, so if the pendant's
+2. ⚠️ **Per-frame live timestamps.** Live frames run on a phone-side continuous
+   clock anchored to arrival (bursts end at their arrival time), and live and
+   backlog frames have different ids, so if the pendant's
    backlog repeats audio that was already streamed live, that audio is currently
    stored **twice** (nothing is lost). Real-time payloads are parsed with the same
    flash-page parser, so they may carry a page timestamp: check on-device whether
