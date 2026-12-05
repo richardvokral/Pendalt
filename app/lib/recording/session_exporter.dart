@@ -24,6 +24,27 @@ class TimelineGap {
   String toString() => 'TimelineGap(at=$startMs, ${lengthMs}ms, ${before.name}→${after.name})';
 }
 
+/// Holes of one kind under the gap threshold: how many, how long in total.
+class HoleTally {
+  final int count;
+  final int ms;
+  const HoleTally({this.count = 0, this.ms = 0});
+
+  @override
+  String toString() => '$count ($ms ms)';
+}
+
+class _HoleCounter {
+  var _count = 0;
+  var _ms = 0;
+  void add(int ms) {
+    _count++;
+    _ms += ms;
+  }
+
+  HoleTally done() => HoleTally(count: _count, ms: _ms);
+}
+
 /// Continuity of a merged (stitched) timeline. Pure: computed from frames
 /// only, so the M1 "not fragmented" check is unit-tested with synthetic data.
 class ContinuityStats {
@@ -56,6 +77,18 @@ class ContinuityStats {
 
   final int gapThresholdMs;
 
+  /// What makes up [unaccountedMs]: holes shorter than the gap threshold,
+  /// by likely cause, minus overlaps. Backlog timestamps come from the
+  /// pendant's page clock, so each page can start a few ms off the end of the
+  /// previous one's audio.
+  final HoleTally sessionPauses;
+  final HoleTally subFrameHoles;
+  final HoleTally frameHoles;
+  final HoleTally liveHoles;
+
+  /// Audio that starts before the previous audio ended.
+  final int overlapMs;
+
   const ContinuityStats({
     required this.frames,
     required this.liveFrames,
@@ -70,16 +103,26 @@ class ContinuityStats {
     required this.backlogInsideLive,
     required this.backlogInsideLiveMs,
     required this.gapThresholdMs,
+    this.sessionPauses = const HoleTally(),
+    this.subFrameHoles = const HoleTally(),
+    this.frameHoles = const HoleTally(),
+    this.liveHoles = const HoleTally(),
+    this.overlapMs = 0,
   });
 
   /// Wall-clock time from the first frame to the end of the last.
   int get spanMs => firstMs == null ? 0 : endMs! - firstMs!;
 
   /// Audio minus the time it should fill (span minus gaps). About 0 when the
-  /// stream is intact. Negative: audio missing inside continuous stretches
-  /// (dropped frames, each hole under the gap threshold). Positive: more audio
-  /// than time (overlapping or duplicated audio).
+  /// stream is intact. Negative: holes under the gap threshold (see
+  /// [sessionPauses], [subFrameHoles], [frameHoles], [liveHoles]). Positive:
+  /// more audio than time (overlapping or duplicated audio, [overlapMs]).
+  /// Equals [overlapMs] minus the holes.
   int get unaccountedMs => audioMs - (spanMs - totalGapMs);
+
+  /// Holes inside one pendant recording session of at least one 20 ms frame:
+  /// the only small holes that can be lost audio.
+  int get possiblyLostMs => frameHoles.ms;
 
   /// [timeline] must be stitched (timestamp-ordered, de-duplicated).
   ///
@@ -102,6 +145,12 @@ class ContinuityStats {
     var totalGap = 0;
     int? prevEnd;
     FrameSource? prevSource;
+    int? prevSession;
+    final pauses = _HoleCounter();
+    final subFrame = _HoleCounter();
+    final frameSized = _HoleCounter();
+    final nearLive = _HoleCounter();
+    var overlap = 0;
     // Live coverage as merged [start, end) intervals, for the overlap check.
     final liveStarts = <int>[];
     final liveEnds = <int>[];
@@ -132,11 +181,24 @@ class ContinuityStats {
           if (gaps.length < maxListedGaps) {
             gaps.add(TimelineGap(startMs: prevEnd, lengthMs: hole, before: prevSource!, after: f.source));
           }
+        } else if (hole > 0) {
+          if (prevSource == FrameSource.live || f.source == FrameSource.live) {
+            nearLive.add(hole);
+          } else if (prevSession != f.sessionId) {
+            pauses.add(hole);
+          } else if (hole < opusSamplesToMs(opusSamplesPer20ms)) {
+            subFrame.add(hole);
+          } else {
+            frameSized.add(hole);
+          }
+        } else if (hole < 0) {
+          overlap += (end < prevEnd ? end : prevEnd) - f.timestampMs;
         }
       }
       // Frames can overlap (bursty live arrival times); never move the end back.
       prevEnd = prevEnd == null || end > prevEnd ? end : prevEnd;
       prevSource = f.source;
+      prevSession = f.sessionId;
     }
 
     var inside = 0;
@@ -163,6 +225,11 @@ class ContinuityStats {
       backlogInsideLive: inside,
       backlogInsideLiveMs: opusSamplesToMs(insideSamples),
       gapThresholdMs: gapThresholdMs,
+      sessionPauses: pauses.done(),
+      subFrameHoles: subFrame.done(),
+      frameHoles: frameSized.done(),
+      liveHoles: nearLive.done(),
+      overlapMs: overlap,
     );
   }
 
@@ -244,7 +311,12 @@ class ExportReport {
     if (s.gapCount > s.gaps.length) b.writeln('  … ${s.gapCount - s.gaps.length} more');
     b
       ..writeln('Unaccounted inside continuous audio: ${signedDuration(s.unaccountedMs)}'
-          ' (≈0 is good; negative = dropped frames)')
+          ' (≈0 is good; negative = holes under ${duration(s.gapThresholdMs)}, made of:)')
+      ..writeln('  pauses between pendant recording sessions: ${tally(s.sessionPauses)}')
+      ..writeln('  under one frame, pendant page clock (no audio missing): ${tally(s.subFrameHoles)}')
+      ..writeln('  next to live audio (BLE arrival timing): ${tally(s.liveHoles)}')
+      ..writeln('  a frame or longer inside a recording session (POSSIBLY LOST AUDIO): ${tally(s.frameHoles)}')
+      ..writeln('  minus overlaps: ${shortDuration(s.overlapMs)}')
       ..writeln('Backlog duplicating live audio: ${s.backlogInsideLive} frames'
           '${s.backlogInsideLive == 0 ? '' : ' (${duration(s.backlogInsideLiveMs)})'}')
       ..writeln('Invalid Opus packets: ${s.invalidPackets}; bad index lines: $skippedIndexLines; '
@@ -254,6 +326,11 @@ class ExportReport {
       ..write(isIntact ? 'RESULT: intact' : 'RESULT: CHECK THE LINES ABOVE');
     return b.toString();
   }
+
+  static String tally(HoleTally t) => t.count == 0 ? 'none' : '${t.count}, ${shortDuration(t.ms)}';
+
+  /// Like [duration], in ms below a second.
+  static String shortDuration(int ms) => ms < 1000 ? '$ms ms' : duration(ms);
 
   static String clock(int epochMs) {
     final t = DateTime.fromMillisecondsSinceEpoch(epochMs);

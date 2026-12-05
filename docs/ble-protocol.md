@@ -121,6 +121,52 @@ From the first Export & check report (no log yet):
 - **Backlog transfer looked slow**: ~21 s of audio in the ~31 s the download
   ran. Needs the log (page indexes, timing) and open question 1 (ACK).
 
+## Observed on the real device (second run, 2026-12-05 evening)
+
+From the Export & check report of the whole day and the last ~300 log lines
+(20:36–22:04), with auto-offload on:
+
+- ✅ **ACK frees pages.** After the offloads the pendant reported ~358 used
+  pages of 95,232, down from the whole June–December backlog. The first run,
+  without ACK, had re-sent the same June pages. Open question 1 is answered
+  for the main point.
+- ✅ **The full backlog is intact on the phone:** 39 min 42 s of audio from
+  2026-06-07 23:11 to 2026-12-05 20:34, 119,029 backlog frames, 0 invalid
+  packets, 0 backlog frames duplicating live, report "intact".
+- **Page size and speed:** ~4 KB pages of ~70–80 frames (~1.5 s of speech).
+  The download ran at ~8.6 pages/s (~35 KB/s), ~13× real time for dense
+  speech. Capacity: 95,232 pages ≈ 40 h of speech.
+- **Diagnostic pages** (firmware logs, no audio) come in runs, e.g. ~130 in
+  pendant session 580. They carry an index and are freed like audio pages.
+- **Short pendant sessions:** 1-frame sessions alternate with real ones.
+  Possibly VAD switching on and off; not investigated.
+- ⚠️ **A download resumes where the last one stopped (within a connection).**
+  A round started at page 20596 while the pendant reported 20536 as oldest.
+  The pages in between had most likely arrived after the previous round's last
+  ACK, while switching back to live. The old rule "the first page must equal
+  `oldest_flash_page`" then blocked every ACK. Run 1 → run 2 (a new
+  connection) started again at the oldest page. The offloader now remembers
+  saved pages across rounds (next section).
+- **The pendant stores audio while streaming live:** the morning's live audio
+  (08:49, run 1) came back as backlog in the evening. Run 1's 31.4 s download
+  shows as a 31.4 s hole in the flash audio at 08:49:19: the pendant probably
+  does not record while downloading (open question 7).
+- **No live audio for 1.5 h after the offload** while the flash grew ~2–3
+  pages per 15 minutes. Most likely the pendant only records and streams
+  speech (VAD), and the room was quiet. Unverified: talk to it and watch
+  "Frames received".
+- **"Unaccounted −6.8 s"** over 39 min of backlog: holes under 1 s between
+  frames. Within a page timestamps are continuous by construction, so these
+  are at page or session boundaries. The report now splits them by cause
+  (`ContinuityStats`): pauses between pendant sessions, holes shorter than one
+  frame (page clock), holes next to live audio, and holes of a frame or more
+  inside a session (the only ones that can be lost audio).
+- **A 9-byte notification** that doesn't parse as a BLE packet arrives in
+  batch mode: most likely a command response (open question 6).
+- **81 live frames** in a day with no live audio streaming in the evening:
+  about one page. Possibly a backlog page that completed after the switch back
+  to live (open question 8).
+
 ## Reconnect
 
 `FlutterBluePlusTransport` (our code) handles link loss:
@@ -140,7 +186,7 @@ After a reconnect the backlog is pulled automatically when **auto-offload** is
 on (next section). If the link dropped in the middle of a download, the app first
 switches the pendant back to real-time mode.
 
-## Backlog offload and ACK (implemented 2026-12, ⚠️ not yet seen on the device)
+## Backlog offload and ACK (implemented 2026-12; freeing confirmed on the device)
 
 `BacklogOffloader` (`app/lib/recording/backlog_offloader.dart`) runs after each
 connect and reconnect (5 s after, so the handshake goes first), when the user
@@ -165,19 +211,29 @@ taps **Pull backlog**, and when auto-offload is switched on.
    nothing is waiting; the button downloads anyway.
 2. Switches to batch mode and collects the pages (each one is written to the
    day's file as it arrives, as before).
-3. Every 2 s, if auto-offload is on, ACKs up to the highest page `h` such that
-   - every page from the status's `oldest_flash_page` to `h` arrived (a page lost
-     in transit or that failed to parse leaves a hole; the ACK stops before it,
-     so the pendant keeps that page and sends it again next round),
-   - the recording was fsynced after those pages were queued, and no frame
-     write failed since the round started.
-   Anything unexpected stops ACKs for the round and is logged: no storage
-   status, the first page's index differing from `oldest_flash_page`, a page
-   without an index.
-4. Ends the round when the page that was newest at the start has arrived, when
+3. Every 2 s it checks the pages delivered since the last check: it fsyncs
+   the recording, and if no frame write failed since the last check those
+   pages count as **saved**. A check with a failed write never counts its
+   pages. Saved page numbers are kept across rounds and offloads for the
+   connection, because the pendant resumes a download where the last one
+   stopped (second run).
+4. If auto-offload is on, it ACKs up to the highest page `h` such that every
+   page from the status's `oldest_flash_page` to `h` is saved. A page lost in
+   transit, that failed to parse or whose write failed leaves a hole; the ACK
+   stops before it, so the pendant keeps that page. If the download resumed
+   past pages the phone never saved, nothing past them is freed in this
+   connection, and the log says so; a new connection starts at the oldest page
+   again. Anything unexpected stops ACKs for the round and is logged: no
+   storage status, a first page before `oldest_flash_page` or after
+   `newest_flash_page` + 1, a page without an index. If a saved page number is
+   higher than the pendant's newest page, its numbering changed and the saved
+   numbers are forgotten.
+5. Ends the round when the page that was newest at the start has arrived, when
    no page has come for 15 s (20 s at the start), or after 3 minutes, then
-   switches back to real-time mode (`enableRealTimeMode`).
-5. With ACKs on, it runs another round (up to 10) after 5 s of live streaming
+   switches back to real-time mode (`enableRealTimeMode`). Pages that complete
+   during that switch still arrive as backlog pages; they are checked right
+   after it and freed in the next round.
+6. With ACKs on, it runs another round (up to 10) after 5 s of live streaming
    if the oldest page moved forward and the number of waiting pages shrank.
    If an ACK doesn't move the oldest page, it stops and logs it (open
    question 1).
@@ -188,11 +244,13 @@ the phone afterwards, and uninstalling the app deletes them (see
 
 ## Open questions / device-discovery TODOs
 
-1. ⚠️ **Batch-download ACK.** Implemented as above, from Omi's code. To confirm
-   on the device: after an offload, does `oldest_flash_page` move forward (the
-   log prints the status before and after each round)? Does the next download
-   start at the first un-ACKed page? Do page `index` values number the same way
-   as `oldest_flash_page`/`newest_flash_page` (the log warns if not)?
+1. ✅/⚠️ **Batch-download ACK.** ✅ An ACK frees the pages (second run: used
+   pages dropped to ~358). ✅ Page `index` values number the same way as
+   `oldest_flash_page`/`newest_flash_page`. ⚠️ Where does a download start?
+   Seen: at the oldest page on a new connection, and **where the last download
+   stopped** within a connection (20596 with 20536 oldest). To confirm with the
+   new build: the log line `the pendant resumed its download at page X; pages
+   A..B were saved earlier` and the ACK that follows.
 2. ⚠️ **Per-frame live timestamps.** Live frames run on a phone-side continuous
    clock anchored to arrival (bursts end at their arrival time), and live and
    backlog frames have different ids, so if the pendant's
@@ -216,7 +274,9 @@ the phone afterwards, and uninstalling the app deletes them (see
    mode: it's unclear whether those bytes are audio or status packets, and
    draining would consume them. On-device: check whether this happens at all. If
    it does, the buffer grows and those bytes are not recorded, so decide
-   how to handle them.
+   how to handle them. Second run: a 9-byte notification that doesn't parse
+   arrived in **batch** mode, most likely the response to a command (batch
+   mode drains the buffer with `releaseDownloadedPages`, so nothing piles up).
 7. ⚠️ **Does the pendant keep recording during a download, and while
    streaming live?** The live stream pauses during a download. The offloader
    logs `the pendant stored N new pages during round n`; N > 0 means the
@@ -225,3 +285,17 @@ the phone afterwards, and uninstalling the app deletes them (see
    `newest_flash_page` climbs while live audio streams, the pendant stores
    everything, its flash fills between offloads, and offloading would repeat
    audio we already have live (open question 2).
+   **Second run:** it stores while streaming live (the morning's live audio
+   came back as backlog), and the flash audio has a hole the length of run 1's
+   download, so it most likely does **not** record during a download. Keep
+   rounds short. Also likely: it records and streams only speech (VAD).
+8. ⚠️ **Backlog pages that complete after the switch to live.** Omi's
+   `disableBatchMode` sets `_isBatchMode = false` once the switch command is
+   written. A page whose last fragment arrives after that is parsed as a
+   real-time payload: its frames are stored as **live** audio at the phone's
+   arrival time, and the page is not freed (no index), so it also comes again
+   as backlog. Nothing is lost, but that audio appears twice, once at the
+   wrong time. The app logs `live payload of N frames arrived X ms after
+   switching back from a download`. If that shows up regularly, the fix is
+   to wait out in-flight pages before switching. That needs a change in the
+   verbatim Omi class or our own switch sequence, so it is not done yet.

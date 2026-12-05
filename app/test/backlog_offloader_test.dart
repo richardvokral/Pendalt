@@ -19,6 +19,13 @@ class FakePendant implements BacklogPendant {
   bool freesOnAck = true;
   bool statusAnswers = true;
 
+  /// A download continues where the last one in this connection stopped
+  /// instead of at the oldest page (seen on the real pendant).
+  bool resumes = false;
+
+  /// Pages still sent while the pendant switches back to live.
+  int inFlightOnStop = 0;
+
   late BacklogOffloader offloader;
   bool batch = false;
   int nextToSend = 0;
@@ -45,13 +52,14 @@ class FakePendant implements BacklogPendant {
   Future<bool> startDownload() async {
     batch = true;
     downloads++;
-    nextToSend = oldest;
+    if (!resumes || nextToSend < oldest) nextToSend = oldest;
     events.add('batch');
     return true;
   }
 
   @override
   Future<void> stopDownload() async {
+    if (batch) _send(inFlightOnStop);
     batch = false;
     events.add('live');
   }
@@ -69,11 +77,15 @@ class FakePendant implements BacklogPendant {
   /// One tick of pendant time.
   void tick() {
     if (!batch) return;
-    for (var k = 0; k < pagesPerTick && nextToSend <= newest; k++, nextToSend++) {
+    _send(pagesPerTick);
+    newest += recordsPerTick;
+  }
+
+  void _send(int pages) {
+    for (var k = 0; k < pages && nextToSend <= newest; k++, nextToSend++) {
       if (dropOnce.remove(nextToSend)) continue;
       offloader.onPage(nextToSend + sentIndexOffset);
     }
-    newest += recordsPerTick;
   }
 }
 
@@ -87,12 +99,13 @@ class Harness {
   void Function(int tick)? onTick;
   int ticks = 0;
 
-  Harness(this.pendant, {bool freePages = true, int maxRounds = 10}) {
+  Harness(this.pendant, {bool freePages = true, int maxRounds = 10, Duration maxRound = const Duration(minutes: 3)}) {
     offloader = BacklogOffloader(
       pendant: pendant,
       flushAndCountWriteFailures: () async => writeFailures,
       freePages: freePages,
       maxRounds: maxRounds,
+      maxRound: maxRound,
       sleep: (d) async {
         nowMs += d.inMilliseconds;
         if (d == offloader.tick) {
@@ -274,6 +287,89 @@ void main() {
     }
     expect(p.acks.last, 159);
     expect(p.downloads, 2);
+  });
+
+  // Device log, 2026-12-05: a round began at page 20596 while the pendant's
+  // oldest page was 20536, and the strict "first page == oldest" rule froze
+  // freeing. The pages in between had arrived after the previous round's last
+  // ACK, while the pendant switched back to live.
+  test('the pendant resumes where it stopped: pages that came while switching to live are freed next round',
+      () async {
+    final p = FakePendant(oldest: 100, newest: 159)
+      ..resumes = true
+      ..inFlightOnStop = 5;
+    final h = Harness(p, maxRound: const Duration(seconds: 6));
+    final rounds = await h.offloader.offload(reason: 'reconnect');
+
+    expect(rounds.first.end, RoundEnd.timeLimit);
+    expect(rounds.first.ackedTo, 129);
+    expect(rounds[1].firstIndex, 135, reason: 'resumed after the 5 pages in flight');
+    expect(rounds[1].notFreedBecause, isNull);
+    expect(p.acks, [109, 119, 129, 144, 154, 159], reason: '130..134 freed with the first ACK of round 2');
+    expect(p.oldest, 160);
+  });
+
+  test('a page that arrives after the round is over is checked and freed in the next offload', () async {
+    final p = FakePendant(oldest: 100, newest: 159)..resumes = true;
+    final h = Harness(p, maxRounds: 1, maxRound: const Duration(seconds: 6));
+    await h.offloader.offload(reason: 'connect');
+    expect((p.acks.last, p.nextToSend), (129, 130));
+
+    // Late notifications, after the switch to live.
+    for (var i = 130; i < 135; i++) {
+      h.offloader.onPage(i);
+    }
+    p.nextToSend = 135;
+
+    final rounds = await h.offloader.offload(reason: 'reconnect');
+    expect(rounds.single.firstIndex, 135);
+    expect(p.acks, [109, 119, 129, 144, 154, 159]);
+  });
+
+  test('late pages are not counted as saved if a frame write failed after them', () async {
+    final p = FakePendant(oldest: 100, newest: 159)..resumes = true;
+    final h = Harness(p, maxRounds: 1, maxRound: const Duration(seconds: 6));
+    await h.offloader.offload(reason: 'connect');
+    for (var i = 130; i < 135; i++) {
+      h.offloader.onPage(i);
+    }
+    h.writeFailures++;
+    p.nextToSend = 135;
+
+    final rounds = await h.offloader.offload(reason: 'reconnect');
+    expect(p.acks, [109, 119, 129]);
+    expect(rounds.single.notFreedBecause, contains('page 130 is not on the phone'));
+  });
+
+  test('a download that resumes past pages the phone never got frees nothing', () async {
+    final p = FakePendant(oldest: 100, newest: 159)..resumes = true;
+    p.nextToSend = 130; // an earlier download got this far; its pages were lost
+    final h = Harness(p);
+    final rounds = await h.offloader.offload(reason: 'reconnect');
+
+    expect(rounds.single.firstIndex, 130);
+    expect(rounds.single.end, RoundEnd.reachedNewest);
+    expect(rounds.single.ackedTo, isNull);
+    expect(rounds.single.notFreedBecause, contains('page 100 is not on the phone'));
+    expect(rounds.single.notFreedBecause, contains('resumed its download at page 130'));
+    expect(p.acks, isEmpty);
+  });
+
+  test('saved page numbers are forgotten when the pendant numbers its pages differently', () async {
+    final p = FakePendant(oldest: 100, newest: 159);
+    final h = Harness(p, freePages: false);
+    await h.offloader.offload(reason: 'Pull backlog', manual: true); // 100..159 saved, nothing freed
+
+    // The pendant now holds other pages under overlapping numbers (reset?)
+    // and resumes at 120: without forgetting, 100..119 would be freed unseen.
+    p
+      ..newest = 129
+      ..resumes = true
+      ..nextToSend = 120;
+    h.offloader.freePages = true;
+    final rounds = await h.offloader.offload(reason: 'reconnect');
+    expect(p.acks, isEmpty);
+    expect(rounds.single.notFreedBecause, contains('page 100 is not on the phone'));
   });
 
   test('pagesWaiting follows the storage status arithmetic', () {

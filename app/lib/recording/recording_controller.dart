@@ -63,6 +63,9 @@ class RecordingController {
   // = one burst); timestamped together by FrameFactory.liveBurst.
   final List<List<int>> _liveBurst = [];
   int _liveBurstArrivalMs = 0;
+
+  /// When the pendant was last switched from a download back to live.
+  int? _backToLiveAtMs;
   Completer<void>? _burstBoundary;
 
   final ValueNotifier<DeviceConnectionState> connectionState =
@@ -111,7 +114,7 @@ class RecordingController {
       final conn = LimitlessDeviceConnection(_transport!);
       _conn = conn;
       _offloader = BacklogOffloader(
-        pendant: _LimitlessBacklog(conn, _liveBurstBoundary),
+        pendant: _LimitlessBacklog(conn, _liveBurstBoundary, _markBackToLive),
         flushAndCountWriteFailures: _flushAndCountWriteFailures,
         freePages: autoOffload.value,
         onProgress: (p) => backlog.value = p,
@@ -178,6 +181,7 @@ class RecordingController {
             'switching the pendant back to live');
         await _liveBurstBoundary();
         await conn.enableRealTimeMode();
+        _markBackToLive();
       }
       if (autoOffload.value) await offloader.offload(reason: 'reconnect');
     });
@@ -208,6 +212,14 @@ class RecordingController {
           'stopped; not stored');
       return;
     }
+    final sinceSwitch = _backToLiveAtMs == null ? null : _liveBurstArrivalMs - _backToLiveAtMs!;
+    if (sinceSwitch != null && sinceSwitch < 5000) {
+      // Omi's connection treats a page that completes after the switch as a
+      // live payload. If this is one, it is backlog stamped with the arrival
+      // time (ble-protocol.md, open question 8). Stored as received.
+      Logger.warning('RecordingController: live payload of ${packets.length} frames arrived $sinceSwitch ms '
+          'after switching back from a download; it may be a backlog page still in flight, stored as live');
+    }
     factory.liveBurst(packets, receivedAtMs: _liveBurstArrivalMs).forEach(_ingest);
     final boundary = _burstBoundary;
     _burstBoundary = null;
@@ -218,6 +230,8 @@ class RecordingController {
   /// after 3 s without live audio). Omi's mode switches clear its fragment
   /// buffer, which would drop a live payload still being reassembled, so
   /// switches wait for this: payloads arrive about every 1.5 s, all at once.
+  void _markBackToLive() => _backToLiveAtMs = DateTime.now().millisecondsSinceEpoch;
+
   Future<void> _liveBurstBoundary() =>
       (_burstBoundary ??= Completer<void>()).future.timeout(const Duration(seconds: 3), onTimeout: () {});
 
@@ -320,7 +334,10 @@ class RecordingController {
       return; // the offloader switches back to live at its next tick
     }
     final conn = _conn;
-    if (conn != null && conn.isBatchMode) await conn.enableRealTimeMode();
+    if (conn != null && conn.isBatchMode) {
+      await conn.enableRealTimeMode();
+      _markBackToLive();
+    }
   }
 
   Future<void> setAutoOffload(bool on) async {
@@ -398,7 +415,8 @@ class RecordingController {
 class _LimitlessBacklog implements BacklogPendant {
   final LimitlessDeviceConnection conn;
   final Future<void> Function() liveBurstBoundary;
-  _LimitlessBacklog(this.conn, this.liveBurstBoundary);
+  final void Function() onBackToLive;
+  _LimitlessBacklog(this.conn, this.liveBurstBoundary, this.onBackToLive);
 
   @override
   Future<Map<String, int>?> storageStatus() => conn.getStorageStatus();
@@ -412,7 +430,10 @@ class _LimitlessBacklog implements BacklogPendant {
   }
 
   @override
-  Future<void> stopDownload() => conn.enableRealTimeMode();
+  Future<void> stopDownload() async {
+    await conn.enableRealTimeMode();
+    onBackToLive();
+  }
 
   /// Omi's class also keeps every page it delivered in a list until its
   /// consumer calls `extractFramesWithSessionInfo()`. Those pages were

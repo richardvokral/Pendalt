@@ -95,16 +95,22 @@ class OffloadRound {
 ///
 /// **Freeing pages (ACK).** Omi's connection hands back the highest page index
 /// it has delivered "so ACK can advance"; the pendant then frees those pages.
-/// Without an ACK every download starts again at the oldest page. Pages are
-/// freed only when [freePages] is on, and only up to the last page that is
-/// provably on the phone:
-///  * every page from the pendant's `oldest_flash_page` up to it arrived (a
+/// Without an ACK a new connection's download starts again at the oldest page.
+/// Pages are freed only when [freePages] is on, and only up to the last page
+/// that is provably on the phone:
+///  * a page counts as saved once a flush after its frames completed with no
+///    frame write failing since the previous check ([flushAndCountWriteFailures],
+///    checked every tick). A window with a failure is never counted, so its
+///    pages stay on the pendant and come again;
+///  * every page from the pendant's `oldest_flash_page` up to it is saved (a
 ///    page lost in transit or that failed to parse leaves a hole, and the ACK
-///    stops before it, so the pendant keeps it and sends it again);
-///  * the frames were fsynced and no frame write failed since the round began
-///    ([flushAndCountWriteFailures]).
-/// Anything unexpected (no storage status, numbering that doesn't match the
-/// status, pages without an index) stops freeing for the round and is logged.
+///    stops before it).
+/// Saved pages are remembered across rounds, because within one connection the
+/// pendant resumes a download where the last one stopped (seen on the device:
+/// a round began at page 20596 while the oldest page was 20536, the pages
+/// that arrived after the previous round's last ACK). Anything unexpected (no
+/// storage status, numbering that doesn't match the status, pages without an
+/// index) stops freeing for the round and is logged.
 class BacklogOffloader {
   final BacklogPendant pendant;
 
@@ -156,9 +162,22 @@ class BacklogOffloader {
   bool _pendingManual = false;
 
   // The current round.
-  final Set<int> _received = {};
+  final Set<int> _roundPages = {};
   int _pagesWithoutIndex = 0;
   int? _lastPageAtMs;
+
+  // Across rounds and offloads (one connection; the offloader is made per
+  // connect). Pages delivered but not yet checked, and pages provably saved.
+  final Set<int> _unchecked = {};
+  final Set<int> _saved = {};
+
+  /// Write failures counted by the last check, or null if unknown (no check
+  /// yet, or the flush failed): pages delivered before the next check are then
+  /// not counted as saved.
+  int? _failuresAtLastCheck;
+
+  /// Pages that arrived after a round had switched back to live.
+  int _late = 0;
 
   bool get isRunning => _running;
 
@@ -187,16 +206,28 @@ class BacklogOffloader {
 
   /// A flash page was delivered (and handed to the store). Called for every
   /// page, including diagnostic pages without audio.
+  ///
+  /// Pages still in flight when a round switches back to live arrive after it;
+  /// they are checked and freed in a later round.
   void onPage(int? index) {
-    if (!_downloading) {
-      Logger.warning('BacklogOffloader: page $index arrived outside a download round (stored, not tracked)');
+    if (_downloading) {
+      _lastPageAtMs = _now();
+      if (index == null) {
+        _pagesWithoutIndex++;
+      } else {
+        _roundPages.add(index);
+        _unchecked.add(index);
+      }
       return;
     }
-    _lastPageAtMs = _now();
     if (index == null) {
-      _pagesWithoutIndex++;
-    } else {
-      _received.add(index);
+      Logger.warning('BacklogOffloader: a page without an index arrived outside a download (stored)');
+      return;
+    }
+    _unchecked.add(index);
+    if (_late++ == 0) {
+      Logger.info('BacklogOffloader: page $index arrived after the download switched back to live '
+          '(stored; freed in a later round once checked)');
     }
   }
 
@@ -288,20 +319,26 @@ class BacklogOffloader {
   Future<OffloadRound> _round(int n, Map<String, int>? status) async {
     final oldest = status?['oldest_flash_page'];
     final newest = status?['newest_flash_page'];
-    _received.clear();
+    _roundPages.clear();
     _pagesWithoutIndex = 0;
     _lastPageAtMs = null;
     _interrupted = false;
     final startMs = _now();
 
-    String? notFreed;
-    int failuresAtStart = 0;
-    if (oldest == null) notFreed = 'no storage status, so the first page to free is unknown';
-    try {
-      failuresAtStart = await flushAndCountWriteFailures();
-    } catch (e) {
-      notFreed ??= 'flushing the recording failed: $e';
+    if (_late > 0) {
+      Logger.info('BacklogOffloader: $_late pages arrived after the last download switched back to live');
+      _late = 0;
     }
+    // Check the pages that came after the last round, and set the baseline.
+    final lateProblem = await _checkpoint(force: true);
+    if (lateProblem != null) {
+      Logger.warning('BacklogOffloader: pages delivered since the last check are not counted as saved: '
+          '$lateProblem (the pendant keeps them)');
+    }
+    _forgetPagesNotOn(oldest, newest);
+
+    String? notFreed;
+    if (oldest == null) notFreed = 'no storage status, so the first page to free is unknown';
 
     onProgress?.call('round $n: starting download');
     if (!await pendant.startDownload()) {
@@ -321,53 +358,59 @@ class BacklogOffloader {
     _downloading = true;
 
     int? acked;
-    int? ackable; // highest page with every page from `oldest` up to it received
+    int? ackable; // highest page with every page from `oldest` up to it saved
+    int? first;
     RoundEnd? end;
-    var numberingChecked = false;
     var numberingFits = false;
     while (end == null) {
       await _sleep(tick);
       pendant.releaseDownloadedPages();
 
-      if (!numberingChecked && _received.isNotEmpty && oldest != null) {
-        numberingChecked = true;
-        final first = _received.reduce(math.min);
-        numberingFits = first == oldest;
+      final problem = await _checkpoint();
+      if (problem != null && notFreed == null) {
+        notFreed = problem;
+        Logger.error('BacklogOffloader: $problem; not freeing pages after ${acked ?? 'none'} this round '
+            '(the pendant keeps them and sends them again)');
+      }
+
+      if (first == null && _roundPages.isNotEmpty && oldest != null) {
+        first = _roundPages.reduce(math.min);
+        // The pendant may resume where an earlier download in this connection
+        // stopped, so the first page can be past `oldest`; never before it, and
+        // never past what it had stored (+1: a page recorded since the status).
+        numberingFits = first >= oldest && (newest == null || first <= newest + 1);
         if (!numberingFits) {
-          notFreed ??= 'the download started at page $first but the pendant reports $oldest as oldest';
+          notFreed ??= 'the download started at page $first but the pendant reports $oldest..$newest';
           Logger.warning('BacklogOffloader: $notFreed (page numbering differs?); not freeing pages');
+        } else if (first > oldest) {
+          final missing = _countMissing(oldest, first - 1);
+          Logger.info('BacklogOffloader: the pendant resumed its download at page $first; '
+              'pages $oldest..${first - 1} ${missing == 0 ? 'were saved earlier' : 'include $missing not on the phone'}');
         }
       }
 
       // Free what is provably saved.
       if (!freePages) notFreed ??= 'auto-offload is off';
       if (_pagesWithoutIndex > 0) notFreed ??= '$_pagesWithoutIndex pages came without an index';
-      if (oldest != null && _received.contains(oldest)) {
-        var h = ackable ?? oldest;
-        while (_received.contains(h + 1)) {
+      if (oldest != null) {
+        var h = ackable ?? oldest - 1;
+        while (_saved.contains(h + 1)) {
           h++;
         }
-        ackable = h;
+        if (h >= oldest) ackable = h;
       }
-      if (notFreed == null && !_linkLost && ackable != null && (acked == null || ackable > acked)) {
-        final problem = await _unsavedFramesSince(failuresAtStart);
-        if (problem != null) {
-          notFreed = problem;
-          Logger.error('BacklogOffloader: $problem; not freeing pages after ${acked ?? 'none'} '
-              '(the pendant keeps them and sends them again)');
-        } else {
-          await pendant.acknowledge(ackable);
-          acked = ackable;
-        }
+      if (notFreed == null && numberingFits && !_linkLost && ackable != null && (acked == null || ackable > acked)) {
+        await pendant.acknowledge(ackable);
+        acked = ackable;
       }
 
-      final pages = _received.length;
+      final pages = _roundPages.length;
       onProgress?.call('round $n: $pages pages'
           '${newest != null && oldest != null ? ' of ${newest - oldest + 1}' : ''}'
           '${acked != null ? ', freed to $acked' : ''}');
 
       final now = _now();
-      final maxIndex = _received.isEmpty ? null : _received.reduce(math.max);
+      final maxIndex = _roundPages.isEmpty ? null : _roundPages.reduce(math.max);
       if (_linkLost) {
         end = RoundEnd.linkLost;
       } else if (_cancel) {
@@ -383,14 +426,22 @@ class BacklogOffloader {
       }
     }
 
-    final maxIndex = _received.isEmpty ? null : _received.reduce(math.max);
-    if (ackable != null && maxIndex != null && ackable < maxIndex && notFreed == null) {
-      final missing = [
-        for (var i = ackable + 1; i < maxIndex && i <= ackable + 5; i++)
-          if (!_received.contains(i)) i
-      ];
-      Logger.warning('BacklogOffloader: pages missing after $ackable (first: $missing): '
-          'not freed past them, the pendant sends them again');
+    final maxIndex = _roundPages.isEmpty ? null : _roundPages.reduce(math.max);
+    if (notFreed == null && numberingFits && oldest != null && maxIndex != null) {
+      final upTo = ackable ?? oldest - 1;
+      if (upTo < maxIndex) {
+        final next = upTo + 1;
+        final missing = [
+          for (var i = next; i <= maxIndex && i <= next + 50; i++)
+            if (!_saved.contains(i)) i
+        ].take(5).toList();
+        notFreed = first != null && next < first
+            ? 'page $next is not on the phone: the pendant resumed its download at page $first '
+                '(on a new connection it starts again at the oldest page)'
+            : 'page $next is not on the phone';
+        Logger.warning('BacklogOffloader: not freed past $upTo, pages missing (first: $missing); '
+            'the pendant keeps them and sends them again');
+      }
     }
     _interrupted = end == RoundEnd.linkLost;
     final round = OffloadRound(
@@ -398,30 +449,71 @@ class BacklogOffloader {
         end: end,
         oldestAtStart: oldest,
         newestAtStart: newest,
-        pages: _received.length,
-        firstIndex: _received.isEmpty ? null : _received.reduce(math.min),
+        pages: _roundPages.length,
+        firstIndex: _roundPages.isEmpty ? null : _roundPages.reduce(math.min),
         lastIndex: maxIndex,
         ackedTo: acked,
         notFreedBecause: notFreed,
         durationMs: _now() - startMs);
     onProgress?.call('round $n: back to live');
-    // Pages still arriving until the pendant switches are stored as usual;
-    // they are not freed, so the pendant sends them again next time.
+    // Pages that complete while the pendant switches still arrive as backlog
+    // pages; check them now so a later round can free them.
     await pendant.stopDownload();
     _downloading = false;
+    final stopProblem = await _checkpoint();
+    if (stopProblem != null) {
+      Logger.warning('BacklogOffloader: pages that arrived while switching back to live are not counted as '
+          'saved: $stopProblem (the pendant keeps them)');
+    }
     return round;
   }
 
-  /// Null if every frame handed to the store so far is fsynced and none failed
-  /// since [failuresAtStart]; otherwise why not.
-  Future<String?> _unsavedFramesSince(int failuresAtStart) async {
+  /// Counts the pages delivered since the last check as saved if a flush after
+  /// them completed and no frame write failed since the last check. Null if
+  /// so (or nothing to check), otherwise why not; those pages are then never
+  /// counted, and the pendant sends them again. [force]: flush even with no
+  /// page to check, to set the baseline.
+  Future<String?> _checkpoint({bool force = false}) async {
+    if (_unchecked.isEmpty && !force) return null;
+    final batch = Set.of(_unchecked);
+    _unchecked.removeAll(batch);
+    final base = _failuresAtLastCheck;
+    final int failures;
     try {
-      final failures = await flushAndCountWriteFailures();
-      if (failures != failuresAtStart) return '${failures - failuresAtStart} frame writes failed during the download';
-      return null;
+      failures = await flushAndCountWriteFailures();
     } catch (e) {
-      return 'flushing the recording failed: $e';
+      _failuresAtLastCheck = null;
+      return batch.isEmpty ? null : 'flushing the recording failed: $e';
     }
+    _failuresAtLastCheck = failures;
+    if (batch.isEmpty) return null;
+    if (base == null) return 'no clean flush before these pages';
+    if (failures != base) return '${failures - base} frame writes failed during the download';
+    _saved.addAll(batch);
+    return null;
+  }
+
+  /// Saved pages the pendant no longer holds are dropped. A saved page past its
+  /// newest page means the pendant numbers pages differently now (reset?), so
+  /// none of the saved numbers can be trusted.
+  void _forgetPagesNotOn(int? oldest, int? newest) {
+    if (oldest == null || newest == null || _saved.isEmpty) return;
+    final highest = _saved.reduce(math.max);
+    if (highest > newest) {
+      Logger.warning('BacklogOffloader: page $highest was saved but the pendant now reports $oldest..$newest; '
+          'its page numbers changed, so earlier saved pages are not freed without downloading them again');
+      _saved.clear();
+      return;
+    }
+    _saved.removeWhere((i) => i < oldest);
+  }
+
+  int _countMissing(int from, int to) {
+    var missing = 0;
+    for (var i = from; i <= to; i++) {
+      if (!_saved.contains(i)) missing++;
+    }
+    return missing;
   }
 
   /// Stop the running offload at the next tick ("Live mode").

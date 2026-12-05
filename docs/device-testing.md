@@ -82,7 +82,10 @@ afterwards they exist only on the phone.
      did not cover it.
    - **Backlog duplicating live audio**: frames the pendant re-sent although we
      had them live (open question 2). Not data loss, but it plays twice.
-   - **Unaccounted**: ≈ 0 is good; clearly negative means dropped frames.
+   - **Unaccounted**: ≈ 0 is good. The lines under it say where a negative
+     number comes from. Only "a frame or longer inside a recording session"
+     can be lost audio. Pauses between pendant sessions and holes under one
+     frame are timing, not loss.
 4. **Play** and seek to the time you walked away: speech should continue with no
    repeat, jump or click.
 

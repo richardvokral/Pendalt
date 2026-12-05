@@ -75,6 +75,34 @@ void main() {
       expect(s.unaccountedMs, -200); // 10 dropped 20 ms frames
     });
 
+    test('small holes are split by cause; only holes inside a pendant session can be lost audio', () {
+      AudioFrame b(int ts, int session) =>
+          AudioFrame(timestampMs: ts, bytes: pkt20ms, source: FrameSource.backlog, id: 'b$session:$ts', sessionId: session);
+      final frames = [
+        // Session 1: two pages of 5 frames; the second page's clock is 4 ms
+        // late, then a 40 ms hole (two frames) inside the session.
+        for (var i = 0; i < 5; i++) b(t0 + i * 20, 1),
+        for (var i = 0; i < 5; i++) b(t0 + 104 + i * 20, 1),
+        for (var i = 0; i < 5; i++) b(t0 + 244 + i * 20, 1),
+        // Session 2 starts 300 ms after session 1 ends.
+        for (var i = 0; i < 5; i++) b(t0 + 644 + i * 20, 2),
+      ];
+      final s = statsOf(frames);
+      expect(s.gapCount, 0);
+      expect((s.subFrameHoles.count, s.subFrameHoles.ms), (1, 4));
+      expect((s.frameHoles.count, s.frameHoles.ms), (1, 40));
+      expect((s.sessionPauses.count, s.sessionPauses.ms), (1, 300));
+      expect(s.liveHoles.count, 0);
+      expect(s.possiblyLostMs, 40);
+      expect(s.unaccountedMs, -344, reason: 'all holes together, no overlaps');
+    });
+
+    test('overlaps are measured, and with the holes they add up to the unaccounted time', () {
+      final s = statsOf([...run(t0, 10), ...run(t0 + 190, 10, src: FrameSource.backlog)]);
+      expect(s.overlapMs, 10);
+      expect(s.unaccountedMs, s.overlapMs - s.sessionPauses.ms - s.subFrameHoles.ms - s.frameHoles.ms - s.liveHoles.ms);
+    });
+
     test('backlog that repeats live audio is detected', () {
       final s = statsOf([...run(t0, 100), ...run(t0, 100, src: FrameSource.backlog)]);
       expect(s.backlogInsideLive, 100);

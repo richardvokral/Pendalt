@@ -172,6 +172,35 @@ Short notes on non-obvious choices (CLAUDE.md convention).
   (tested without awaits between calls). If the new day can't be opened,
   recording continues in the old day and the switch is retried a minute later.
 
+## M1 after the second device run (2026-12-05)
+
+- **Saved pages are remembered across rounds.** On the device a download
+  resumed at the page after the last one it had sent (20596), not at the
+  oldest page (20536). The rule "first page = oldest page" then froze freeing.
+  The offloader now keeps the set of page numbers that are provably saved
+  (fsync done, no failed write since the previous check, checked every 2 s
+  and once more after switching back to live) for the connection. The ACK
+  covers the gap-free run from `oldest_flash_page` through that set. It is
+  kept in memory only. After an app restart nothing is freed until the
+  pendant sends those pages again, which a new connection does. Safety
+  against renumbering: page numbers below the oldest page are dropped, and a
+  saved number above the pendant's newest page clears the set.
+- **A failed write only blocks its own check window.** Before, any failure
+  stopped ACKs from that point in the round. Now the pages checked in a window
+  with a failure are never counted as saved (the pendant keeps them and sends
+  them again), and the ACK can't pass that hole. Freeing still stops for the
+  rest of the round.
+- **The continuity report splits small holes by cause** instead of a single
+  "unaccounted" number: pauses between pendant sessions, holes under one
+  20 ms frame (page clock), holes next to live audio, and holes of a frame or
+  more inside one pendant session. Only the last can be lost audio. Applies to
+  the run-2 "−6.8 s", which can't be judged without the split.
+- **In-flight pages after the switch to live are only logged, not fixed.**
+  Omi's verbatim class parses a page that completes after `disableBatchMode`
+  as live audio (ble-protocol.md, open question 8). Nothing is lost. Fixing it
+  means changing the order of the mode switch, so first the log has to show
+  that it happens.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -187,12 +216,15 @@ Short notes on non-obvious choices (CLAUDE.md convention).
 ## Verification status
 
 - ✅ On the real pendant (2026-12-05): connect, handshake, live + backlog audio,
-  0 invalid Opus packets. See "Observed on the real device" in ble-protocol.md.
-- ✅ In-container: `flutter analyze` clean; `flutter test` green (110 tests):
+  0 invalid Opus packets. ACK frees pages, and the whole backlog (June to
+  December) downloaded intact. See "Observed on the real device" in
+  ble-protocol.md.
+- ✅ In-container: `flutter analyze` clean; `flutter test` green (117 tests):
   stitcher, segmenter, frame factory (multi-page backlog), store (resume,
   crash-damaged index, concurrent appends, midnight rollover), Ogg writer (CRC,
   lacing, round-trip), exporter + continuity report, ffmpeg decode equality,
-  reconnect backoff, backlog offload + ACK rules, settings, release-mode
+  reconnect backoff, backlog offload + ACK rules (incl. a download that
+  resumes mid-connection), settings, release-mode
   logging, log file. The release APK builds.
 - ⛔ Device-dependent (real phone; BLE can't run in CI/emulator): M0 and M1 —
   follow `docs/device-testing.md`.
