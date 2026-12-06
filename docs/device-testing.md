@@ -127,14 +127,18 @@ Setup (once): web admin → **Devices** → create a token → **Copy** the
 connection code. In the app: **Settings → Add connection code** (it is
 prefilled if it is on the clipboard) → **Save**. Expect `Connected as "<name>"`.
 
-1. **Settings → Sync now.** The status goes `Reading recordings` →
-   `Uploading <day>` → `Fetching days` → `Up to date`. The first sync of a long
-   history takes several passes (4 min each, 15 s apart); the status says how
-   many hours are left.
+1. **Settings → Sync now** (or the sync icon / pull down on Days). The status
+   goes `Reading recordings` → `Uploading <day> <hour>, piece n of m · 40 %`
+   (with a bar) → `Fetching days` → `Up to date` or `Uploaded; the server is
+   processing`. Sync now also sends audio that is only seconds old. The first
+   sync of a long history takes several passes (4 min each, 15 s apart); the
+   status says how many hours are left. While a backlog download runs it says
+   it is waiting for it.
 2. **Days tab**: every day with audio, by when it was *recorded* (the June
    backlog shows as June days). Uploaded days show the server's status:
-   `Transcribing` → `Summarizing` → `Collecting` (today; the day summary is
-   written after midnight) → `Done`.
+   `Transcribing 40 %` → `Summarizing` → `Collecting` (today; the day summary is
+   written after midnight) → `Done`. For 10 minutes after a sync the list
+   refreshes itself every 30 s while the server works.
 3. Talk for a few minutes, wait ~5 minutes (a piece goes up once it is 3
    minutes old; sync runs every 5), then pull down on Days. Today shows the new
    conversation; open the day: conversation time, title, summary and the

@@ -252,10 +252,17 @@ the phone afterwards, and uninstalling the app deletes them (see
 1. ✅/⚠️ **Batch-download ACK.** ✅ An ACK frees the pages (second run: used
    pages dropped to ~358). ✅ Page `index` values number the same way as
    `oldest_flash_page`/`newest_flash_page`. ⚠️ Where does a download start?
-   Seen: at the oldest page on a new connection, and **where the last download
-   stopped** within a connection (20596 with 20536 oldest). To confirm with the
-   new build: the log line `the pendant resumed its download at page X; pages
-   A..B were saved earlier` and the ACK that follows.
+   Seen: at the oldest page on a new connection (run 1 → run 2), and **where
+   the last download stopped** within a connection (20596 with 20536 oldest).
+   ⚠️ **2026-12-06 (server logs, build 4382b59): it also resumes across
+   connections.** Three downloads on two app starts and one button press all
+   began at 20596 while the pendant reported 20536 as oldest; the phone did not
+   have 20536..20595 (60 pages), so each offload freed nothing and downloaded
+   20596..newest again (35 s, 39 s, then 81 s, growing with the backlog). The
+   pendant does not seem to send pages before its read position again, and
+   Omi's protocol has no "download from page N" command. Open: does a power
+   cycle of the pendant reset the read position? Are 20536..20595 audio or
+   diagnostic pages? Until then those 60 pages block every ACK.
 2. ⚠️ **Per-frame live timestamps.** Live frames run on a phone-side continuous
    clock anchored to arrival (bursts end at their arrival time), and live and
    backlog frames have different ids, so if the pendant's

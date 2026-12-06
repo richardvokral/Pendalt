@@ -353,6 +353,40 @@ not implemented"), and entering the connection code showed a red error screen.
   - Entries are kept 30 days; one table with `source` = server | app, `level`,
     `at`, `message`, `context` (stack, ids, app build) and the device.
 
+## M2: second phone run, progress, Soniox prep (2026-12-06)
+
+Read from the `logs` table: uploads to object storage now work, and the first
+day went through transcription, conversations and the day summary. The user
+asked for visible progress when testing, and whether Soniox (speaker labels)
+is ready.
+
+- **"Sync now" sends audio that is seconds old.** Timer passes still wait
+  until a piece ended 3 minutes ago; the buttons (Sync now, pull to refresh)
+  use 15 s. A piece that grows afterwards gets a new key that overlaps the old
+  one, and the server replaces it (one extra transcription at most). A "Sync
+  now" made while a backlog download runs stays pending and checks every 15 s.
+- **Progress.** A pass reports 0–1 over the hours it checks (and the pieces
+  within an hour): Days shows it under the title with a bar, Settings in the
+  sync card. The day list carries transcription progress per day
+  (`chunks: {total, transcribed, pending, failed}`), shown as "Transcribing
+  40 %" in the app and the admin. After uploads or a Sync now, the app fetches
+  the day list every 30 s for 10 minutes while a day is transcribing or
+  summarizing, so the percentages move without pressing anything.
+- **Soniox is ready to switch to:** API key on API keys, provider and model on
+  Models (speaker labels on by default). Transcripts then read "Speaker 1: …"
+  per line. Speaker numbers start again in each piece (~10 min), so the
+  conversation prompt now says so. **Days → a day → Transcribe again** redoes a
+  day's transcripts with the current settings (and then its conversations and
+  summaries), to compare providers on the same audio.
+- **Log noise.** Omi's info-level `event:` lines (871 diagnostic-page lines
+  in one 8-minute offload) stay in the phone's file; "no live audio" is logged
+  at the start of a quiet stretch and every 15 minutes, not every minute, and
+  only while connected; the 15-minute storage check is skipped while the
+  pendant is away (it logged "device is not connected" errors).
+- **Found, not fixed: the pendant resumes downloads across connections**
+  (ble-protocol.md, open question 1). Nothing has been freed since; offloads
+  get longer. Waiting on a device check before deciding.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -371,6 +405,10 @@ not implemented"), and entering the connection code showed a red error screen.
   0 invalid Opus packets. ACK frees pages, and the whole backlog (June to
   December) downloaded intact. See "Observed on the real device" in
   ble-protocol.md.
+- ✅ In-container (M2 progress, 2026-12-06): `flutter test` green (153
+  tests): Sync now sends fresh audio while the timer waits, progress values,
+  polling while the server transcribes, Omi events kept off the server. Web:
+  47 tests (day progress, transcribe a day again), lint, types, build.
 - ✅ In-container (M2 first phone run, 2026-12-06): `flutter test` green
   (151 tests), adding the log outbox (levels, cap, batches, restart, lines
   logged during a send), log sending in sync passes, and the connection-code

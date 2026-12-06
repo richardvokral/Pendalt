@@ -22,6 +22,7 @@ void main() {
     box.onError = () => errors++;
     box.attach();
     Logger.debug('per-frame detail');
+    DebugLogManager.logEvent('limitless_diagnostic_page_skipped', {'index': 1}); // stays on the phone
     Logger.info('RecordingController: reconnected');
     Logger.warning('FBP: link lost');
     DebugLogManager.logError(StateError('boom'), StackTrace.current, 'Limitless: write failed');

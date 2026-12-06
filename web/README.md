@@ -64,6 +64,11 @@ lists it as pending until you click **Apply migrations**.
 | Summary | **OpenAI** (`gpt-6.2-sol`, …) | Responses API. Effort maps to reasoning effort. |
 | | **Anthropic** (`claude-sonnet-5-5`, `claude-opus-5-5`, …) | Messages API (streamed). Effort maps to output effort. |
 
+Switching transcription applies to new audio. To compare on audio you already
+have: **Days → a day → Transcribe again** redoes that day with the current
+settings (its conversations and summaries follow). With Soniox speaker labels,
+the numbers start again in each piece of audio (~10 min) and carry no names.
+
 The **Models** page saves the default. On a transcript's page you can summarize
 again with any provider or model, and every summary is kept next to the others
 so you can compare them. Model names are free text, so a new model only needs
@@ -85,7 +90,7 @@ pieces around it.
 |---|---|
 | `GET /api/v1/ping` | Checks the token → `{ok, device}` |
 | `POST /api/v1/chunks?startMs&endMs&frames&audioMs` | Body: Ogg Opus (`audio/ogg`, ≤ 4 MB). → 201 `{id, status: "new", day, replaced}`, or 200 `exists` for audio the server already has. A chunk replaces every chunk whose times overlap it. |
-| `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, updatedAt, …}]}`, newest first |
+| `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, chunks: {total, transcribed, pending, failed}, updatedAt, …}]}`, newest first |
 | `GET /api/v1/days/<yyyy-mm-dd>` | The day summary, conversations (summary + transcript pieces) and progress |
 | `POST /api/v1/days/<yyyy-mm-dd>/summarize` | Summarize the day now instead of after midnight → 202 |
 | `POST /api/v1/logs` | The phone's log lines: `{app?: {build, …}, entries: [{at, level, message, context?}]}` (≤ 500, info/warning/error/debug) → `{stored}` |

@@ -37,6 +37,8 @@ class FakeServer {
   String? failWith; // 'network' | 'unauthorized'
   final List<Map<String, dynamic>> logBatches = [];
   bool failLogs = false;
+  String listStatus = 'done';
+  int listChunks = 1, listTranscribed = 1;
   bool Function(int startMs)? reject;
 
   int get frames => chunks.fold(0, (n, c) => n + c['frames']!);
@@ -67,7 +69,8 @@ class FakeServer {
           jsonEncode({
             'timezone': 'Europe/Prague',
             'days': [
-              {'day': '2026-12-01', 'title': 'Planning day', 'status': 'done', 'audioMs': 1000, 'chunkCount': 1, 'conversationCount': 1, 'startMs': 1, 'endMs': 2, 'updatedAt': 'u1#1'},
+              {'day': '2026-12-01', 'title': 'Planning day', 'status': listStatus, 'audioMs': 1000, 'chunkCount': 1, 'conversationCount': 1, 'startMs': 1, 'endMs': 2, 'updatedAt': 'u1#1',
+               'chunks': {'total': listChunks, 'transcribed': listTranscribed, 'pending': listChunks - listTranscribed, 'failed': 0}},
             ],
           }),
           200);
@@ -352,6 +355,53 @@ void main() {
       await sync.syncNow();
       expect(server.uploads, 2);
       expect(await sync.cachedDay('2026-12-01'), isNotNull); // fetched again from the new server
+    });
+
+    test('Sync now sends audio that is seconds old; the timer waits until it settles', () async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final fresh = speech(now - 80 * 1000, 60 * 1000); // ended 20 s ago
+      await record(RecordingStore.dayId(DateTime.now()), fresh);
+      final seen = <SyncStatus>[];
+      sync.status.addListener(() => seen.add(sync.status.value));
+
+      await sync.syncNow(manual: false);
+      expect(server.uploads, 0);
+      expect(sync.status.value.pendingWindows, greaterThan(0));
+
+      await sync.syncNow(); // the button
+      expect(server.frames, fresh.length);
+      expect(sync.status.value.message, 'Up to date');
+      expect(sync.status.value.progress, isNull);
+      final progress = [for (final s in seen) if (s.progress != null) s.progress!];
+      expect(progress, isNotEmpty);
+      expect(progress.every((p) => p >= 0 && p < 1), isTrue);
+      expect(seen.any((s) => s.message.startsWith('Uploading ') && s.line.endsWith('%')), isTrue);
+    });
+
+    test('after a Sync now the day list is fetched again while the server is transcribing', () async {
+      final polling = SyncService(
+        baseDir: tmp,
+        settings: settings,
+        offloadRunning: () => false,
+        httpClient: MockClient(server.handle),
+        processingPoll: const Duration(milliseconds: 50),
+      );
+      addTearDown(polling.dispose);
+      await polling.load();
+      server.listStatus = 'transcribing';
+      server.listChunks = 4;
+      server.listTranscribed = 1;
+      await polling.syncNow();
+      final row = polling.days.firstWhere((r) => r.day == '2026-12-01');
+      expect(row.cloud!.transcribedPercent, 25);
+      expect(polling.status.value.message, 'Uploaded; the server is processing');
+
+      server.listStatus = 'done';
+      server.listTranscribed = 4;
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      final lists = server.requests.where((r) => r == 'GET /api/v1/days').length;
+      expect(lists, 2); // one poll saw "done", then it stopped
+      expect(polling.days.firstWhere((r) => r.day == '2026-12-01').cloud!.transcribedPercent, isNull);
     });
 
     test('no server: nothing is sent and the status says where to add it', () async {

@@ -15,8 +15,8 @@ Give:
 Do not invent anything that is not in the transcript. If something is unclear, say so.`;
 
 export const DEFAULT_CONVERSATION_INSTRUCTIONS = `You summarize one conversation recorded by a wearable microphone.
-Each line of the transcript starts with the local time it was recorded.
-The transcript may contain recognition errors and fragments, and has no speaker names.
+Each block of the transcript starts with the local time it was recorded ([HH:MM], one block per piece of audio).
+The transcript may contain recognition errors and fragments. It has no names. Lines may start with speaker labels ("Speaker 1:"); the numbers start again in each block, so the same number in two blocks can be a different person.
 Write in the language of the transcript (usually Czech).
 Answer in exactly this shape:
 - First line: a short title (at most 8 words), without "#" or quotes.

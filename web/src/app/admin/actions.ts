@@ -17,11 +17,11 @@ import { currentAudioStore, deleteStorageConfig, s3AudioStore, setStorageConfig,
 import { createDeviceToken, revokeDeviceToken } from "@/lib/devices";
 import { deleteKey, requireKey, setKey } from "@/lib/keys";
 import { summarizeAndStore, transcribeAndStore } from "@/lib/pipeline";
-import { processUser, rebuildAll, requestDaySummary, retryFailed } from "@/lib/processing";
+import { processUser, rebuildAll, requestDaySummary, retranscribeDay, retryFailed } from "@/lib/processing";
 import { requireSession } from "@/lib/session";
 import { getSettings, saveSettings, settingsSchema, splitList, type Settings } from "@/lib/settings";
 import { DAY_RE } from "@/lib/time";
-import { KEY_PROVIDERS, summaryProvider, transcriptionProvider } from "@/providers/registry";
+import { KEY_PROVIDERS, summaryProvider, summaryProviders, transcriptionProvider, transcriptionProviders } from "@/providers/registry";
 import { listModels } from "@/providers/list-models";
 import type { KeyProvider } from "@/providers/types";
 
@@ -106,11 +106,20 @@ export async function saveSettingsAction(_prev: ActionState, formData: FormData)
         dayInstructions: s(formData.get("d.dayInstructions") ?? ""),
       },
     };
+    const before = await getSettings(db, user.id);
+    // A new provider with the old provider's model left in the field: use the new provider's default model.
+    if (candidate.transcription.provider !== before.transcription.provider && candidate.transcription.model === before.transcription.model) {
+      const p = transcriptionProviders.find((x) => x.id === candidate.transcription.provider);
+      if (p) candidate.transcription.model = p.defaultModel;
+    }
+    if (candidate.summary.provider !== before.summary.provider && candidate.summary.model === before.summary.model) {
+      const p = summaryProviders.find((x) => x.id === candidate.summary.provider);
+      if (p) candidate.summary.model = p.defaultModel;
+    }
     const parsed = settingsSchema.safeParse(candidate);
     if (!parsed.success) {
       return { error: parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") };
     }
-    const before = await getSettings(db, user.id);
     await saveSettings(db, user.id, parsed.data);
     // New days or conversation boundaries: recompute and rebuild (summaries follow on the next run).
     const regroup =
@@ -278,6 +287,22 @@ export async function summarizeDayNowAction(_prev: ActionState, formData: FormDa
     return { ok: "Requested. Reload in a minute." };
   } catch (e) {
     return failure("Requesting the day summary", e);
+  }
+}
+
+export async function retranscribeDayAction(_prev: ActionState, formData: FormData): Promise<ActionState> {
+  try {
+    const { db, user, secret } = await adminContext();
+    const day = String(formData.get("day") ?? "");
+    if (!DAY_RE.test(day)) return { error: "no such day" };
+    const n = await retranscribeDay(db, user.id, day);
+    if (!n) return { error: "no audio for that day" };
+    const { transcription } = await getSettings(db, user.id);
+    after(() => processUser(db, secret, user.id).catch((e) => console.error("processing after re-transcribe failed:", e)));
+    refresh();
+    return { ok: `${n} pieces are being transcribed again with ${transcription.provider} · ${transcription.model}. Reload in a minute or two.` };
+  } catch (e) {
+    return failure("Transcribing the day again", e);
   }
 }
 

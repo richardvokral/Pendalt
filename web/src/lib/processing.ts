@@ -480,6 +480,24 @@ export async function requestDaySummary(db: Db, userId: string, day: string): Pr
   return rows.length > 0;
 }
 
+/**
+ * Transcribes a day's audio again with the current transcription settings
+ * (e.g. to compare providers on the same audio). Its transcripts are deleted;
+ * conversations and the day summary are rebuilt from the new ones. Returns
+ * how many chunks will be transcribed.
+ */
+export async function retranscribeDay(db: Db, userId: string, day: string): Promise<number> {
+  const ofDay = and(eq(chunks.userId, userId), eq(chunks.day, day));
+  const rows = await db.select({ transcriptId: chunks.transcriptId }).from(chunks).where(ofDay);
+  if (!rows.length) return 0;
+  await db.update(chunks).set({ status: "pending", attempts: 0, error: null, transcriptId: null, updatedAt: new Date() }).where(ofDay);
+  const ids = rows.flatMap((r) => (r.transcriptId ? [r.transcriptId] : []));
+  if (ids.length) await db.delete(transcripts).where(and(eq(transcripts.userId, userId), inArray(transcripts.id, ids)));
+  await db.update(days).set({ attempts: 0, error: null }).where(and(eq(days.userId, userId), eq(days.day, day)));
+  await markDaysDirty(db, userId, [day]);
+  return rows.length;
+}
+
 /** Give everything that failed for good a fresh set of attempts. */
 export async function retryFailed(db: Db, userId: string): Promise<void> {
   await db.update(chunks).set({ attempts: 0, status: "pending" }).where(and(eq(chunks.userId, userId), eq(chunks.status, "failed")));

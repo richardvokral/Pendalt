@@ -1,12 +1,21 @@
 import { describe, expect, it } from "vitest";
 
-import { audioObjects, chunks, leases } from "@/db/schema";
+import { audioObjects, chunks, leases, transcripts } from "@/db/schema";
 import { s3AudioStore, testAudioStore } from "@/lib/audio-store";
 import { BadChunk, ingestChunk } from "@/lib/chunks";
 import { getDay, listDays } from "@/lib/days";
 import { setKey } from "@/lib/keys";
 import { listLogs } from "@/lib/logs";
-import { claimLease, groupChunks, MAX_ATTEMPTS, processUser, requestDaySummary, splitTitle, type ChunkRow } from "@/lib/processing";
+import {
+  claimLease,
+  groupChunks,
+  MAX_ATTEMPTS,
+  processUser,
+  requestDaySummary,
+  retranscribeDay,
+  splitTitle,
+  type ChunkRow,
+} from "@/lib/processing";
 import { ensureOwner } from "@/lib/users";
 import { json, migratedDb, mockFetch, SECRET } from "./helpers";
 
@@ -147,12 +156,36 @@ describe("processing", () => {
     expect(prompts.filter(Boolean)).toHaveLength(1);
 
     const list = await listDays(db, user.id, NOW);
-    expect(list.days).toMatchObject([{ day: "2026-12-04", status: "done", title: "Den 3" }]);
+    expect(list.days).toMatchObject([
+      { day: "2026-12-04", status: "done", title: "Den 3", chunks: { total: 3, transcribed: 3, pending: 0, failed: 0 } },
+    ]);
 
     const before = api.counts();
     const idle = await processUser(db, SECRET, user.id, { deps: { fetch: api.fetch }, now: () => NOW });
     expect(idle).toMatchObject({ transcribed: 0, conversations: 0, days: 0 });
     expect(api.counts()).toEqual(before);
+  });
+
+  it("transcribes a day again on request; conversations and the day summary follow", async () => {
+    const { db, user } = await setup();
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(4, 10, 0), prague(4, 10, 2)), ogg(1), { nowMs: NOW });
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(4, 10, 3), prague(4, 10, 5)), ogg(2), { nowMs: NOW });
+    const api = openai();
+    await processUser(db, SECRET, user.id, { deps: { fetch: api.fetch }, now: () => NOW });
+    expect((await getDay(db, user.id, "2026-12-04", NOW))!.status).toBe("done");
+
+    expect(await retranscribeDay(db, user.id, "2026-12-04")).toBe(2);
+    expect(await retranscribeDay(db, user.id, "2026-12-03")).toBe(0);
+    expect(await db.select().from(transcripts)).toHaveLength(0);
+    const waiting = await listDays(db, user.id, NOW);
+    expect(waiting.days[0]).toMatchObject({ status: "transcribing", chunks: { total: 2, transcribed: 0, pending: 2 } });
+
+    const report = await processUser(db, SECRET, user.id, { deps: { fetch: api.fetch }, now: () => NOW });
+    expect(report).toMatchObject({ transcribed: 2, conversations: 1, days: 1 });
+    const day = (await getDay(db, user.id, "2026-12-04", NOW))!;
+    expect(day).toMatchObject({ status: "done", stale: false, chunks: { total: 2, transcribed: 2 } });
+    expect(day.conversations).toHaveLength(1);
+    expect(api.counts()).toEqual({ transcriptions: 4, summaries: 4 });
   });
 
   it("re-summarizes only what late audio changed, showing the old summary meanwhile", async () => {

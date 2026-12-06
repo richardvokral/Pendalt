@@ -33,7 +33,11 @@ export type DayListItem = {
   endMs: number | null;
   /** Changes whenever anything shown for the day changes. */
   updatedAt: string;
+  /** Transcription progress: chunks in total, transcribed, waiting (or retrying), failed for good. */
+  chunks: ChunkProgress;
 };
+
+export type ChunkProgress = { total: number; transcribed: number; pending: number; failed: number };
 
 export type ConversationView = {
   id: string;
@@ -58,33 +62,34 @@ export type DayDetail = DayListItem & {
   /** The summary is from before the day last changed. */
   stale: boolean;
   error: string | null;
-  chunks: { total: number; transcribed: number; pending: number; failed: number };
   conversations: ConversationView[];
 };
 
-type ChunkCounts = { pending: number; failed: number };
-
-function listStatus(d: typeof days.$inferSelect, counts: ChunkCounts | undefined, today: string): DayStatus {
+function listStatus(d: typeof days.$inferSelect, counts: ChunkProgress | undefined, today: string): DayStatus {
   if (counts?.pending) return "transcribing";
   if (d.attempts >= MAX_ATTEMPTS) return "failed";
   if (d.summarizedHash) return d.dirty ? "summarizing" : "done";
   return d.day >= today && !d.summarizeNow ? "collecting" : "summarizing";
 }
 
-async function chunkCounts(db: Db, userId: string, dayKeys?: string[]): Promise<Map<string, ChunkCounts>> {
+async function chunkCounts(db: Db, userId: string, dayKeys?: string[]): Promise<Map<string, ChunkProgress>> {
   const rows = await db
     .select({
       day: chunks.day,
+      total: sql<number>`count(*)`.mapWith(Number),
+      transcribed: sql<number>`count(*) filter (where ${chunks.status} = 'done')`.mapWith(Number),
       pending: sql<number>`count(*) filter (where ${chunks.status} = 'pending' or (${chunks.status} = 'failed' and ${chunks.attempts} < ${MAX_ATTEMPTS}))`.mapWith(Number),
       failed: sql<number>`count(*) filter (where ${chunks.status} = 'failed' and ${chunks.attempts} >= ${MAX_ATTEMPTS})`.mapWith(Number),
     })
     .from(chunks)
     .where(dayKeys ? and(eq(chunks.userId, userId), inArray(chunks.day, dayKeys)) : eq(chunks.userId, userId))
     .groupBy(chunks.day);
-  return new Map(rows.map((r) => [r.day, { pending: r.pending, failed: r.failed }]));
+  return new Map(rows.map((r) => [r.day, { total: r.total, transcribed: r.transcribed, pending: r.pending, failed: r.failed }]));
 }
 
-const item = (d: typeof days.$inferSelect, status: DayStatus): DayListItem => ({
+const NO_CHUNKS: ChunkProgress = { total: 0, transcribed: 0, pending: 0, failed: 0 };
+
+const item = (d: typeof days.$inferSelect, status: DayStatus, progress: ChunkProgress = NO_CHUNKS): DayListItem => ({
   day: d.day,
   title: d.title,
   status,
@@ -94,6 +99,7 @@ const item = (d: typeof days.$inferSelect, status: DayStatus): DayListItem => ({
   startMs: d.startMs,
   endMs: d.endMs,
   updatedAt: `${d.updatedAt.toISOString()}#${d.version}`,
+  chunks: progress,
 });
 
 export async function listDays(db: Db, userId: string, nowMs = Date.now()): Promise<{ timezone: string; days: DayListItem[] }> {
@@ -101,7 +107,7 @@ export async function listDays(db: Db, userId: string, nowMs = Date.now()): Prom
   const today = dayKey(nowMs, s.timezone);
   const rows = await db.select().from(days).where(eq(days.userId, userId)).orderBy(desc(days.day));
   const counts = await chunkCounts(db, userId);
-  return { timezone: s.timezone, days: rows.map((d) => item(d, listStatus(d, counts.get(d.day), today))) };
+  return { timezone: s.timezone, days: rows.map((d) => item(d, listStatus(d, counts.get(d.day), today), counts.get(d.day))) };
 }
 
 export async function getDay(db: Db, userId: string, day: string, nowMs = Date.now()): Promise<DayDetail | null> {
@@ -160,15 +166,15 @@ export async function getDay(db: Db, userId: string, day: string, nowMs = Date.n
   else if (!allSummarized) status = "summarizing";
   else status = d.day >= today && !d.summarizeNow ? "collecting" : "summarizing";
 
+  const progress = { total: chunkRows.length, transcribed: chunkRows.filter((c) => c.status === "done").length, pending, failed };
   return {
-    ...item(d, status),
+    ...item(d, status, progress),
     timezone: s.timezone,
     summary: d.summary,
     provider: d.provider,
     model: d.model,
     stale: d.summary != null && !current,
     error: d.error,
-    chunks: { total: chunkRows.length, transcribed: chunkRows.filter((c) => c.status === "done").length, pending, failed },
     conversations: views,
   };
 }

@@ -15,7 +15,8 @@ import '../ble/ble_logging.dart';
 /// Lines wait here (and in `sync/log-outbox.json`, so a restart keeps them)
 /// until a sync pass sends them; an error line asks for a send soon. Holds at
 /// most [capacity] lines: past that the oldest go, and the next send says how
-/// many. Debug lines stay in the phone's own log file.
+/// many. Debug lines, and Omi's info-level `event:` lines, stay in the
+/// phone's own log file.
 ///
 /// Never logs through [Logger] itself (its lines would come straight back
 /// here); its own problems go to the console.
@@ -73,6 +74,10 @@ class LogOutbox {
 
   void add(LogRecord r) {
     if (r.level == 'debug') return;
+    // Omi's structured events (`event:limitless_…`) at info level come by the
+    // hundred during a backlog download (one per diagnostic page); they stay
+    // in the phone's log file. Their warnings and errors are sent.
+    if (r.level == 'info' && r.message.startsWith('event:')) return;
     final message = r.message.length > maxMessage ? '${r.message.substring(0, maxMessage - 1)}…' : r.message;
     _lines.addLast(_Queued(++_seq, r.time.millisecondsSinceEpoch, r.level, message));
     while (_lines.length > capacity) {

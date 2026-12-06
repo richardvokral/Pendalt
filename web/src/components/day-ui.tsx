@@ -1,4 +1,4 @@
-import type { ConversationStatus, DayStatus } from "@/lib/days";
+import type { ChunkProgress, ConversationStatus, DayStatus } from "@/lib/days";
 
 const DAY_LABELS: Record<DayStatus, string> = {
   transcribing: "transcribing",
@@ -19,7 +19,17 @@ const CONV_LABELS: Record<ConversationStatus, string> = {
 
 const cls = (s: string) => (s === "done" ? "pill ok" : s === "failed" ? "pill bad" : "pill wait");
 
-export const DayStatusPill = ({ status }: { status: DayStatus }) => <span className={cls(status)}>{DAY_LABELS[status]}</span>;
+/** While transcribing: how far, e.g. "transcribing 40 %". */
+export function dayStatusLabel(status: DayStatus, chunks?: ChunkProgress): string {
+  if (status === "transcribing" && chunks && chunks.total > 0) {
+    return `${DAY_LABELS[status]} ${Math.floor((100 * chunks.transcribed) / chunks.total)} %`;
+  }
+  return DAY_LABELS[status];
+}
+
+export const DayStatusPill = ({ status, chunks }: { status: DayStatus; chunks?: ChunkProgress }) => (
+  <span className={cls(status)}>{dayStatusLabel(status, chunks)}</span>
+);
 export const ConversationStatusPill = ({ status }: { status: ConversationStatus }) => (
   <span className={cls(status)}>{CONV_LABELS[status]}</span>
 );

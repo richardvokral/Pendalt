@@ -22,6 +22,16 @@ class CloudDayItem {
   /// Changes whenever anything shown for the day changes.
   final String updatedAt;
 
+  /// Transcription progress (pieces of audio).
+  final int chunksTotal;
+  final int chunksTranscribed;
+  final int chunksPending;
+  final int chunksFailed;
+
+  /// How far transcription is, 0–100, while the day is transcribing.
+  int? get transcribedPercent =>
+      status == 'transcribing' && chunksTotal > 0 ? (100 * chunksTranscribed) ~/ chunksTotal : null;
+
   CloudDayItem.fromJson(Map<String, dynamic> j)
       : day = _str(j['day']) ?? '',
         title = _str(j['title']),
@@ -31,7 +41,11 @@ class CloudDayItem {
         conversationCount = _int(j['conversationCount']),
         startMs = _intOrNull(j['startMs']),
         endMs = _intOrNull(j['endMs']),
-        updatedAt = _str(j['updatedAt']) ?? '';
+        updatedAt = _str(j['updatedAt']) ?? '',
+        chunksTotal = _int((j['chunks'] as Map?)?['total']),
+        chunksTranscribed = _int((j['chunks'] as Map?)?['transcribed']),
+        chunksPending = _int((j['chunks'] as Map?)?['pending']),
+        chunksFailed = _int((j['chunks'] as Map?)?['failed']);
 }
 
 class CloudDayList {
@@ -97,10 +111,6 @@ class CloudDay extends CloudDayItem {
   final bool stale;
   final String? model;
   final String? error;
-  final int chunksTotal;
-  final int chunksTranscribed;
-  final int chunksPending;
-  final int chunksFailed;
   final List<CloudConversation> conversations;
 
   CloudDay.fromJson(super.j)
@@ -109,10 +119,6 @@ class CloudDay extends CloudDayItem {
         stale = j['stale'] == true,
         model = _str(j['model']),
         error = _str(j['error']),
-        chunksTotal = _int((j['chunks'] as Map?)?['total']),
-        chunksTranscribed = _int((j['chunks'] as Map?)?['transcribed']),
-        chunksPending = _int((j['chunks'] as Map?)?['pending']),
-        chunksFailed = _int((j['chunks'] as Map?)?['failed']),
         conversations = [
           for (final c in (j['conversations'] is List ? j['conversations'] as List : const []))
             if (c is Map<String, dynamic>) CloudConversation.fromJson(c),

@@ -235,13 +235,28 @@ class RecordingController {
   Future<void> _liveBurstBoundary() =>
       (_burstBoundary ??= Completer<void>()).future.timeout(const Duration(seconds: 3), onTimeout: () {});
 
+  /// Minutes in a row without live audio (logged at the start of a quiet
+  /// stretch and then every 15 minutes, not every minute).
+  int _quietMinutes = 0;
+
   void _logLiveStats() {
     final stats = _frames?.takeLiveStats();
-    if (stats != null) Logger.info('RecordingController: live delivery, last minute: $stats');
+    if (stats == null || connectionState.value != DeviceConnectionState.connected) return;
+    if (stats.bursts == 0) {
+      if (_quietMinutes++ % 15 == 0) {
+        Logger.info('RecordingController: live delivery: no live audio'
+            '${_quietMinutes > 1 ? ' for ${_quietMinutes - 1} minutes' : ' in the last minute'}');
+      }
+      return;
+    }
+    _quietMinutes = 0;
+    Logger.info('RecordingController: live delivery, last minute: $stats');
   }
 
   void _logStorageStatus() {
     if (_offloader?.isRunning ?? true) return; // the offload logs it
+    // Asking a pendant that is away only logs a "not connected" error.
+    if (connectionState.value != DeviceConnectionState.connected) return;
     pendantStorageStatus().catchError((Object e, StackTrace st) {
       Logger.warning('RecordingController: periodic storage status failed: $e');
       return null;

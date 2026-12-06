@@ -29,15 +29,31 @@ class SyncStatus {
   /// Hours of audio waiting to be cut and uploaded.
   final int pendingWindows;
 
-  const SyncStatus({this.running = false, this.message = '', this.error, this.lastSync, this.pendingWindows = 0});
+  /// How far this pass's uploads are, 0–1 (null: not uploading).
+  final double? progress;
 
-  SyncStatus copyWith({bool? running, String? message, String? error, bool clearError = false, DateTime? lastSync, int? pendingWindows}) =>
+  const SyncStatus(
+      {this.running = false, this.message = '', this.error, this.lastSync, this.pendingWindows = 0, this.progress});
+
+  /// The message with the upload percentage, for the screen.
+  String get line => progress == null ? message : '$message · ${(progress! * 100).floor()} %';
+
+  SyncStatus copyWith(
+          {bool? running,
+          String? message,
+          String? error,
+          bool clearError = false,
+          DateTime? lastSync,
+          int? pendingWindows,
+          double? progress,
+          bool clearProgress = false}) =>
       SyncStatus(
         running: running ?? this.running,
         message: message ?? this.message,
         error: clearError ? null : (error ?? this.error),
         lastSync: lastSync ?? this.lastSync,
         pendingWindows: pendingWindows ?? this.pendingWindows,
+        progress: clearProgress ? null : (progress ?? this.progress),
       );
 }
 
@@ -82,6 +98,15 @@ class SyncService {
   /// How long after an error line its log goes up (if no pass sends it first).
   final Duration errorLogDelay;
 
+  /// "Sync now" sends pieces that ended this long ago (passes on the timer
+  /// wait for [ChunkerConfig.settleMs]).
+  final Duration manualSettle;
+
+  /// After uploads or a "Sync now", how often the day list is fetched again
+  /// while the server is still transcribing or summarizing, and for how long.
+  final Duration processingPoll;
+  final Duration processingPollFor;
+
   final ValueNotifier<SyncStatus> status = ValueNotifier(const SyncStatus(message: 'Starting'));
 
   /// Goes up whenever the days data changed (local or from the server).
@@ -94,6 +119,8 @@ class SyncService {
   Timer? _timer;
   Timer? _soon;
   Timer? _logSoon;
+  bool _manualWanted = false;
+  DateTime? _pollUntil;
   Future<void>? _current;
   bool _again = false;
   bool _stopped = false;
@@ -108,6 +135,9 @@ class SyncService {
     http.Client? httpClient,
     this.logs,
     this.errorLogDelay = const Duration(seconds: 30),
+    this.manualSettle = const Duration(seconds: 15),
+    this.processingPoll = const Duration(seconds: 30),
+    this.processingPollFor = const Duration(minutes: 10),
   }) : _httpClient = httpClient { // ignore: prefer_initializing_formals
     logs?.onError = _sendLogsSoon;
   }
@@ -129,8 +159,8 @@ class SyncService {
   /// [load], then sync now and every [interval].
   Future<void> start() async {
     await load();
-    _timer = Timer.periodic(interval, (_) => syncNow());
-    _soon = Timer(const Duration(seconds: 3), syncNow);
+    _timer = Timer.periodic(interval, (_) => syncNow(manual: false));
+    _soon = Timer(const Duration(seconds: 3), () => syncNow(manual: false));
   }
 
   void stop() {
@@ -141,8 +171,11 @@ class SyncService {
   }
 
   /// Runs a pass now (or right after the one running). Never throws: errors
-  /// go to [status] and the log.
-  Future<void> syncNow() {
+  /// go to [status] and the log. [manual] (the buttons): also send audio that
+  /// is only seconds old, and follow the server's processing closely for a
+  /// while.
+  Future<void> syncNow({bool manual = true}) {
+    if (manual) _manualWanted = true;
     if (_current != null) {
       _again = true;
       return _current!;
@@ -153,10 +186,12 @@ class SyncService {
   Future<void> _runPasses() async {
     do {
       _again = false;
-      final next = await _pass();
+      final manual = _manualWanted;
+      _manualWanted = false;
+      final next = await _pass(manual: manual);
       if (next != null && !_stopped) {
         _soon?.cancel();
-        _soon = Timer(next, syncNow);
+        _soon = Timer(next, () => syncNow(manual: false));
       }
     } while (_again && !_stopped);
   }
@@ -253,10 +288,12 @@ class SyncService {
   }
 
   /// One pass. Returns when to run the next one, if sooner than [interval].
-  Future<Duration?> _pass() async {
+  Future<Duration?> _pass({bool manual = false}) async {
     final catalog = _catalog, ledger = _ledger;
     if (catalog == null || ledger == null) return null;
-    status.value = status.value.copyWith(running: true, message: 'Reading recordings');
+    if (manual) _pollUntil = DateTime.now().add(processingPollFor);
+    final cfg = manual ? config.withSettle(manualSettle.inMilliseconds) : config;
+    status.value = status.value.copyWith(running: true, message: 'Reading recordings', clearProgress: true);
     Duration? next;
     PendaltApi? api;
     try {
@@ -275,33 +312,61 @@ class SyncService {
 
       final pending = _pending();
       var uploaded = 0;
+      var waitingForDownload = false;
       if (pending.isNotEmpty && offloadRunning()) {
-        next = const Duration(minutes: 1);
+        waitingForDownload = true;
         Logger.info('SyncService: ${pending.length} hours to upload; waiting for the backlog download to finish');
       } else {
         final deadline = DateTime.now().add(passBudget);
-        for (var i = 0; i < pending.length; i++) {
+        final total = pending.length;
+        for (var i = 0; i < total; i++) {
           if (_stopped) break;
-          if (DateTime.now().isAfter(deadline) || offloadRunning()) {
-            next = offloadRunning() ? const Duration(minutes: 1) : const Duration(seconds: 15);
+          if (offloadRunning()) {
+            waitingForDownload = true;
             break;
           }
-          status.value = status.value.copyWith(
-              message: 'Uploading ${pending[i].day} (${pending.length - i} hours to check)', pendingWindows: pending.length - i);
-          uploaded += await _uploadWindow(api, catalog, ledger, pending[i]);
+          if (DateTime.now().isAfter(deadline)) {
+            next = const Duration(seconds: 15);
+            break;
+          }
+          final w = pending[i];
+          final hour = DateTime.fromMillisecondsSinceEpoch(w.fromMs);
+          final what = '${w.day} ${hour.hour.toString().padLeft(2, '0')}:00';
+          void show(int piece, int pieces) => status.value = status.value.copyWith(
+                message: pieces == 0 ? 'Checking $what' : 'Uploading $what, piece ${piece + 1} of $pieces',
+                pendingWindows: total - i,
+                progress: (i + (pieces == 0 ? 0 : piece / pieces)) / total,
+              );
+          show(0, 0);
+          uploaded += await _uploadWindow(api, catalog, ledger, w, cfg, show);
         }
         if (uploaded > 0) revision.value++;
       }
+      if (waitingForDownload) {
+        // Check again soon; a "Sync now" waiting here stays one.
+        next = manual ? const Duration(seconds: 15) : const Duration(minutes: 1);
+        if (manual) _manualWanted = true;
+      }
+      if (uploaded > 0) _pollUntil = DateTime.now().add(processingPollFor);
 
-      status.value = status.value.copyWith(message: 'Fetching days');
+      status.value = status.value.copyWith(message: 'Fetching days', clearProgress: true);
       await _refreshCloud(api);
       final left = _pending().length;
+      final processing = _cloudList?.days.any((d) => d.status == 'transcribing' || d.status == 'summarizing') ?? false;
+      final until = _pollUntil;
+      if (processing && until != null && DateTime.now().isBefore(until) && (next == null || next > processingPoll)) {
+        next = processingPoll;
+      }
       status.value = SyncStatus(
-        message: left == 0
-            ? 'Up to date'
-            : next != null
-                ? '$left hours still to upload'
-                : 'Up to date (the latest audio goes up once it is a few minutes old)',
+        message: waitingForDownload
+            ? 'Waiting for the pendant\'s download to finish; $left hours to upload'
+            : left == 0
+                ? processing
+                    ? 'Uploaded; the server is processing'
+                    : 'Up to date'
+                : next != null
+                    ? '$left hours still to upload'
+                    : 'Up to date (the latest audio goes up once it is a few minutes old)',
         lastSync: DateTime.now(),
         pendingWindows: left,
       );
@@ -311,11 +376,12 @@ class SyncService {
         running: false,
         message: e.unauthorized ? 'The server refused the token: paste a new connection code' : 'Sync failed; retrying later',
         error: e.toString(),
+        clearProgress: true,
       );
       next = null; // the next regular pass retries
     } catch (e, st) {
       Logger.error('SyncService: sync pass failed: $e\n$st');
-      status.value = status.value.copyWith(running: false, message: 'Sync failed; retrying later', error: '$e');
+      status.value = status.value.copyWith(running: false, message: 'Sync failed; retrying later', error: '$e', clearProgress: true);
     } finally {
       if (api != null) await _sendLogs(api);
       api?.close();
@@ -375,7 +441,8 @@ class SyncService {
   /// Cuts one window and uploads its new settled pieces. Returns how many
   /// went up. Throws [ApiException] when the server can't be reached or
   /// fails; pieces it refuses for good are logged and skipped.
-  Future<int> _uploadWindow(PendaltApi api, DayCatalog catalog, SyncLedger ledger, SyncWindow w) async {
+  Future<int> _uploadWindow(PendaltApi api, DayCatalog catalog, SyncLedger ledger, SyncWindow w, ChunkerConfig config,
+      void Function(int piece, int pieces) progress) async {
     final versions = w.versions(catalog);
     final dayStart = dayStartMs(w.day), dayEnd = dayEndMs(w.day);
     final loadFrom = w.fromMs - config.lookbackMs < dayStart ? dayStart : w.fromMs - config.lookbackMs;
@@ -389,7 +456,8 @@ class SyncService {
     }
     var sent = 0;
     try {
-      for (final c in prepared.toUpload) {
+      for (final (i, c) in prepared.toUpload.indexed) {
+        progress(i, prepared.toUpload.length);
         try {
           final r = await api.uploadChunk(
               startMs: c.key.startMs, endMs: c.key.endMs, frames: c.key.frames, audioMs: c.audioMs, ogg: c.ogg);

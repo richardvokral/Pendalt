@@ -134,7 +134,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 builder: (context, s, _) => Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(s.message),
+                    Text(s.line),
+                    if (s.running) ...[
+                      const SizedBox(height: 6),
+                      LinearProgressIndicator(value: s.progress),
+                      const SizedBox(height: 6),
+                    ],
                     if (s.lastSync != null) Text('Last sync ${clock(s.lastSync!.millisecondsSinceEpoch)}', style: text.bodySmall),
                     if (s.pendingWindows > 0) Text('${s.pendingWindows} hours of audio to check or upload', style: text.bodySmall),
                     if (s.error != null) Text(s.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
@@ -149,8 +154,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     const SizedBox(height: 8),
                     Text(
                       'Audio goes up in pieces of up to ~10 minutes once it is a few minutes old, newest day first, '
-                      'every 5 minutes while the app runs. The server transcribes it, groups it into conversations '
-                      'and writes the summaries; the app shows the same text as the web.',
+                      'every 5 minutes while the app runs; Sync now also sends audio that is only seconds old. '
+                      'The server transcribes it, groups it into conversations and writes the summaries; '
+                      'the app shows the same text as the web.',
                       style: text.bodySmall,
                     ),
                   ],

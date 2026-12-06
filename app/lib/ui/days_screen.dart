@@ -32,6 +32,13 @@ Color _statusColor(BuildContext context, String status) {
   };
 }
 
+/// "Transcribing 40 %" while the server transcribes the day.
+String _dayLabel(CloudDayItem d) {
+  final label = _dayStatus[d.status] ?? d.status;
+  final pct = d.transcribedPercent;
+  return pct == null ? label : '$label $pct %';
+}
+
 Widget _pill(BuildContext context, String status, String label) => Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(color: _statusColor(context, status), borderRadius: BorderRadius.circular(10)),
@@ -62,12 +69,19 @@ class DaysScreen extends StatelessWidget {
           ),
         ],
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(20),
+          preferredSize: const Size.fromHeight(24),
           child: ValueListenableBuilder<SyncStatus>(
             valueListenable: sync.status,
-            builder: (context, s, _) => Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: Text(s.message, style: Theme.of(context).textTheme.labelSmall),
+            builder: (context, s, _) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4, left: 16, right: 16),
+                  child: Text(s.line,
+                      style: Theme.of(context).textTheme.labelSmall, maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
+                SizedBox(height: 3, child: s.running ? LinearProgressIndicator(value: s.progress) : null),
+              ],
             ),
           ),
         ),
@@ -114,7 +128,7 @@ class _DayTile extends StatelessWidget {
     final (status, label) = row.waitingUpload
         ? (sync.server == null ? ('local', 'On phone') : ('uploading', 'Uploading'))
         : cloud != null
-            ? (cloud.status, _dayStatus[cloud.status] ?? cloud.status)
+            ? (cloud.status, _dayLabel(cloud))
             : ('local', sync.server == null ? 'On phone' : 'Uploading');
     return ListTile(
       title: Text(formatDay(row.day)),
@@ -217,7 +231,7 @@ class _DayScreenState extends State<DayScreen> {
             if (d != null) ...[
               const SizedBox(height: 8),
               Row(children: [
-                _pill(context, d.status, _dayStatus[d.status] ?? d.status),
+                _pill(context, d.status, _dayLabel(d)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(

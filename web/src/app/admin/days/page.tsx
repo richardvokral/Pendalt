@@ -57,7 +57,7 @@ export default async function DaysPage() {
                 <td>{duration(d.audioMs)}</td>
                 <td>{d.conversationCount}</td>
                 <td>
-                  <DayStatusPill status={d.status} />
+                  <DayStatusPill status={d.status} chunks={d.chunks} />
                 </td>
               </tr>
             ))}

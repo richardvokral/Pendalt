@@ -6,7 +6,8 @@ import { ConversationStatusPill, DayStatusPill, duration } from "@/components/da
 import { adminContext } from "@/lib/admin";
 import { getDay } from "@/lib/days";
 import { clock, DAY_RE } from "@/lib/time";
-import { processNowAction, summarizeDayNowAction } from "../../actions";
+import { getSettings } from "@/lib/settings";
+import { processNowAction, retranscribeDayAction, summarizeDayNowAction } from "../../actions";
 
 export const instant = false;
 export const maxDuration = 300;
@@ -15,8 +16,9 @@ export default async function DayPage({ params }: { params: Promise<{ day: strin
   const { day } = await params;
   if (!DAY_RE.test(day)) notFound();
   const { db, user } = await adminContext();
-  const d = await getDay(db, user.id, day);
+  const [d, settings] = await Promise.all([getDay(db, user.id, day), getSettings(db, user.id)]);
   if (!d) notFound();
+  const stt = `${settings.transcription.provider} · ${settings.transcription.model}`;
   const tz = d.timezone;
   return (
     <>
@@ -27,7 +29,7 @@ export default async function DayPage({ params }: { params: Promise<{ day: strin
         {d.day} {d.title && <>· {d.title}</>}
       </h1>
       <p className="muted">
-        <DayStatusPill status={d.status} /> {duration(d.audioMs)} of audio in {d.chunks.total} pieces ({d.chunks.transcribed}{" "}
+        <DayStatusPill status={d.status} chunks={d.chunks} /> {duration(d.audioMs)} of audio in {d.chunks.total} pieces ({d.chunks.transcribed}{" "}
         transcribed{d.chunks.pending ? `, ${d.chunks.pending} waiting` : ""}
         {d.chunks.failed ? `, ${d.chunks.failed} failed` : ""}), {d.conversations.length} conversations
       </p>
@@ -51,6 +53,14 @@ export default async function DayPage({ params }: { params: Promise<{ day: strin
             <input type="hidden" name="day" value={d.day} />
           </ActionForm>
           <ActionForm action={processNowAction} submit="Process now" variant="secondary" pendingText="Processing…" />
+          <ActionForm
+            action={retranscribeDayAction}
+            submit={`Transcribe again (${stt})`}
+            variant="secondary"
+            confirmText={`Transcribe all ${d.chunks.total} pieces of ${d.day} again with ${stt}? This day's transcripts, conversation summaries and day summary are replaced.`}
+          >
+            <input type="hidden" name="day" value={d.day} />
+          </ActionForm>
         </div>
       </section>
 

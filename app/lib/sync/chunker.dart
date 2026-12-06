@@ -42,6 +42,11 @@ class ChunkerConfig {
     this.overlapMs = 2000,
   }) : assert(3600000 % cellMs == 0, 'cellMs must divide an hour');
 
+  /// The same cutting with another settle time ("Sync now" sends audio that
+  /// is seconds old; a piece that grows afterwards replaces it on the server).
+  ChunkerConfig withSettle(int ms) =>
+      ChunkerConfig(gapMs: gapMs, cellMs: cellMs, searchMs: searchMs, settleMs: ms, overlapMs: overlapMs);
+
   /// How much audio before a window must be loaded for its first cut to come
   /// out the same as when the window before it was cut.
   int get lookbackMs => searchMs + gapMs + overlapMs + 1000;
