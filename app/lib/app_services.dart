@@ -24,7 +24,7 @@ class AppServices {
     final docs = await getApplicationDocumentsDirectory();
     final settings = await CaptureSettings.load(docs);
     final controller = RecordingController();
-    await controller.init(settings: settings);
+    await controller.init(settings: settings, docs: docs);
     return AppServices._(
       docs,
       settings,

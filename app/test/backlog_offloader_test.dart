@@ -84,10 +84,13 @@ class FakePendant implements BacklogPendant {
   void _send(int pages) {
     for (var k = 0; k < pages && nextToSend <= newest; k++, nextToSend++) {
       if (dropOnce.remove(nextToSend)) continue;
-      offloader.onPage(nextToSend + sentIndexOffset);
+      offloader.onPage(nextToSend + sentIndexOffset, timestampMs: pageTimeMs(nextToSend));
     }
   }
 }
+
+/// When the fake pendant recorded page [index].
+int pageTimeMs(int index) => 1700000000000 + index * 1500;
 
 class Harness {
   int nowMs = 0;
@@ -99,9 +102,14 @@ class Harness {
   void Function(int tick)? onTick;
   int ticks = 0;
 
-  Harness(this.pendant, {bool freePages = true, int maxRounds = 10, Duration maxRound = const Duration(minutes: 3)}) {
+  Harness(this.pendant,
+      {bool freePages = true,
+      int maxRounds = 10,
+      Duration maxRound = const Duration(minutes: 3),
+      void Function(ResumeGap?)? onResumeGap}) {
     offloader = BacklogOffloader(
       pendant: pendant,
+      onResumeGap: onResumeGap,
       flushAndCountWriteFailures: () async => writeFailures,
       freePages: freePages,
       maxRounds: maxRounds,
@@ -370,6 +378,97 @@ void main() {
     final rounds = await h.offloader.offload(reason: 'reconnect');
     expect(p.acks, isEmpty);
     expect(rounds.single.notFreedBecause, contains('page 100 is not on the phone'));
+  });
+
+  group('pages the pendant never sends (a resume gap)', () {
+    /// Round 1 of every test: the pendant (100..159) resumes at 130, as if an
+    /// earlier download got that far and its pages were lost.
+    Future<(Harness, List<ResumeGap?>)> gapFound() async {
+      final gaps = <ResumeGap?>[];
+      final p = FakePendant(oldest: 100, newest: 159)
+        ..resumes = true
+        ..nextToSend = 130;
+      final h = Harness(p, onResumeGap: gaps.add);
+      final rounds = await h.offloader.offload(reason: 'reconnect');
+      expect(rounds.single.ackedTo, isNull);
+      return (h, gaps);
+    }
+
+    test('is reported with its range and the time of the page the download resumed at', () async {
+      final (h, gaps) = await gapFound();
+      final gap = gaps.single!;
+      expect((gap.from, gap.to, gap.missing, gap.resumedAt), (100, 129, 30, 130));
+      expect(gap.resumedAtMs, pageTimeMs(130));
+      expect(h.offloader.resumeGap, gap);
+      expect(h.pendant.acks, isEmpty);
+    });
+
+    test('once approved, a new connection frees it with the saved pages after it', () async {
+      final (h, gaps) = await gapFound();
+      final p = h.pendant;
+      h.offloader
+        ..linkLost() // a new connection: the pendant starts at 130 again
+        ..approvedGap = gaps.single;
+      p.nextToSend = 130;
+      final rounds = await h.offloader.offload(reason: 'reconnect');
+
+      expect(rounds.first.ackedTo, 159);
+      expect(p.acks.first, 159, reason: 'the approved 100..129, then 130..159 saved in the first offload');
+      expect(p.oldest, 160);
+      expect(gaps.last, isNull, reason: 'the gap is gone');
+      expect(h.offloader.resumeGap, isNull);
+      expect(h.offloader.approvedGap, isNull, reason: 'the approval is used up');
+    });
+
+    test('once approved on the same link, it is freed even if nothing new is sent', () async {
+      final (h, gaps) = await gapFound();
+      final p = h.pendant; // resumes after 159: nothing left to send
+      h.offloader.approvedGap = gaps.single;
+      final rounds = await h.offloader.offload(reason: 'Free pages button', manual: true);
+
+      expect(rounds.first.end, RoundEnd.nothingSent);
+      expect(p.acks, [159]);
+      expect(p.oldest, 160);
+      expect(gaps.last, isNull);
+    });
+
+    test('after a link loss, nothing is freed before a page proves the numbering again', () async {
+      final (h, gaps) = await gapFound();
+      final p = h.pendant;
+      h.offloader
+        ..linkLost()
+        ..approvedGap = gaps.single;
+      final rounds = await h.offloader.offload(reason: 'reconnect', manual: true);
+
+      expect(rounds.single.end, RoundEnd.nothingSent);
+      expect(p.acks, isEmpty);
+    });
+
+    test('an approval frees only its own range', () async {
+      final (h, gaps) = await gapFound();
+      final p = h.pendant;
+      final gap = gaps.single!;
+      h.offloader.approvedGap = ResumeGap(from: 110, to: gap.to, missing: 20, resumedAt: gap.resumedAt);
+      p.nextToSend = 130;
+      final rounds = await h.offloader.offload(reason: 'reconnect');
+
+      expect(p.acks, isEmpty, reason: '100..109 are neither saved nor approved');
+      expect(rounds.single.notFreedBecause, contains('page 100 is not on the phone'));
+    });
+
+    test('an approval is dropped when the pendant numbers its pages differently', () async {
+      final (h, gaps) = await gapFound();
+      final p = h.pendant
+        ..oldest = 0
+        ..newest = 50
+        ..nextToSend = 0;
+      h.offloader.approvedGap = gaps.single;
+      await h.offloader.offload(reason: 'reconnect');
+
+      expect(h.offloader.approvedGap, isNull);
+      expect(gaps.last, isNull);
+      expect(p.acks.first, 9, reason: 'pages 0.. are freed as they are saved, as usual');
+    });
   });
 
   test('pagesWaiting follows the storage status arithmetic', () {

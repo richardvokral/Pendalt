@@ -387,6 +387,45 @@ is ready.
   (ble-protocol.md, open question 1). Nothing has been freed since; offloads
   get longer. Waiting on a device check before deciding.
 
+## M2: stuck pendant pages, button marks, pendant guide (2026-12-06)
+
+The user asked whether the pendant's memory is being freed now (it is not)
+and approved a button to free the pages the pendant never sends. They also
+asked whether the app can see a short press of the pendant's button, and for a
+guide to the pendant in the app.
+
+- **Freeing the pages the pendant never sends needs the person's yes, each
+  time.** Audio is sacred, so the offloader still frees only pages provably on
+  the phone. When a download resumes past pages the phone lacks, it reports
+  the gap (`ResumeGap`); the Pendant tab shows a card with the page range and
+  when the first sent page was recorded (the stuck audio is older), and **Free
+  these pages…** asks first. The approval covers exactly that range, only
+  while the pendant holds it, and it is dropped if the pendant's numbering
+  changes. It survives reconnects until the pages are freed, not app restarts.
+  No automatic rule (such as "after N identical resumes"): that would delete
+  audio silently.
+- **Pages saved earlier in a link can be freed before a round's first page
+  arrives.** Once a round's page numbers matched the storage status, later
+  rounds on the same link may ACK right away (the approval above usually has
+  nothing new to download). A link loss requires a matching page again.
+- **Button presses are read next to Omi's class, not in it.** Omi's
+  connection keeps only double presses. Instead of editing the verbatim file,
+  the app listens to the same RX notifications through flutter_blue_plus's
+  global event stream (no second `setNotifyValue`, survives reconnects) and
+  parses them with a copy of Omi's parser that keeps every event. Presses are
+  logged (so they reach admin → Logs) and kept as marks per day; sending them
+  to the server, where the summary can treat a marked moment as important,
+  waits until the device shows that presses arrive.
+- **The pendant guide is in Czech**, unlike the rest of the UI, because it is
+  reading material for the person using it. It is written only from sources:
+  Limitless's help center is offline since the service ended (its LED table is
+  quoted from search results), so it relies on memsist.com's manual written
+  from it and Omi's help pages, and says where they disagree (whether a
+  2-second hold switches the pendant or only the recording). It says what the
+  app cannot do (restart from the phone: the command is unknown).
+- **The Pendant tab scrolls as a whole**: the new card no longer fit a phone
+  screen with the scan results under a fixed column.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -400,6 +439,15 @@ is ready.
   Flutter past 3.44.
 
 ## Verification status
+
+- ✅ In-container (stuck pages, button, guide, 2026-12-06): `flutter test`
+  green (167 tests), adding the resume gap (reported with its range and time;
+  freed only once approved, on a new connection and on the same link; only
+  its own range; dropped when the numbering changes; nothing before a page
+  after a link loss), the button parser (all events, other messages, 20 000
+  random packets never throw), marks per day, and the Pendant tab and guide
+  laid out on a phone screen. Not yet on the device: freeing 20536..20595,
+  and whether button presses arrive.
 
 - ✅ On the real pendant (2026-12-05): connect, handshake, live + backlog audio,
   0 invalid Opus packets. ACK frees pages, and the whole backlog (June to

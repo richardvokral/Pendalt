@@ -247,6 +247,28 @@ Auto-offload is **off by default** (`settings.json`): freed pages exist only on
 the phone afterwards, and uninstalling the app deletes them (see
 `decisions.md`). With it off, **Pull backlog** downloads once without ACKing.
 
+## The button (from Omi's code; not yet seen on our device)
+
+Button events come on the RX characteristic like everything else. Omi's
+`_tryParseButtonStatus` reads them from every notification: the packet's first
+`0x22` field (the payload), a payload starting with `0x42` (the button status
+message, length 2..50), and in it `0x08` with the event: 0 not pressed, 1
+short press, 2 long press, 3 double press (4 is accepted but unnamed). Omi
+drops short presses ("what to do with this?") and long presses ("Limitless
+uses this to start/stop recording on device") and maps double presses to its
+own pause/resume.
+
+We keep `limitless_connection.dart` verbatim and read the same notifications a
+second time (`FlutterBluePlusTransport.watchNotifications`, which adds no GATT
+op) with a copy of that parser that returns every event
+(`app/lib/ble/button_events.dart`, attributed). Each press is logged as
+`PendantButton: short press (notification: 08 …)` with the raw bytes, and kept
+as a mark in `marks/<day>.jsonl`. **To check on the device:** do presses arrive
+at all, as one notification each, and which number a short press gives. The
+user sees the LED blink on a short press while recording (the Limitless app's
+"star a moment"). Presses while the pendant is not connected are not seen;
+whether flash pages carry them is unknown.
+
 ## Open questions / device-discovery TODOs
 
 1. ✅/⚠️ **Batch-download ACK.** ✅ An ACK frees the pages (second run: used
@@ -263,6 +285,21 @@ the phone afterwards, and uninstalling the app deletes them (see
    Omi's protocol has no "download from page N" command. Open: does a power
    cycle of the pendant reset the read position? Are 20536..20595 audio or
    diagnostic pages? Until then those 60 pages block every ACK.
+   **Same evening (build 4382b59 → 183d061):** every offload of the day (about
+   15) still began at 20596, also after an app update and a storage session
+   change (593 → 625; it also changed 581 → 586 → 593 in the morning without a
+   restart, so it is no sign of a power cycle). Page 20596 starts storage
+   session 551 (`didStartSession`) and was recorded 2026-12-05 08:41:15 UTC,
+   the first audio the server has, so the 60 pages are older. Waiting pages
+   grew 508 → 1105 in 12 hours and each offload downloads all of them again
+   (up to the 3-minute limit on a weak link).
+   **Decision (user, 2026-12-06):** the Pendant tab shows such a gap
+   (`ResumeGap`: the pendant's oldest page up to the page before where its
+   download began, with how many of them the phone lacks) and offers **Free
+   these pages…** with a confirmation. Only after it are exactly those pages
+   freed, together with the saved pages after them; nothing is freed past a
+   gap without that. Expected after it: oldest page past 21600, and short
+   downloads again. Still open: where the next new connection starts.
 2. ⚠️ **Per-frame live timestamps.** Live frames run on a phone-side continuous
    clock anchored to arrival (bursts end at their arrival time), and live and
    backlog frames have different ids, so if the pendant's

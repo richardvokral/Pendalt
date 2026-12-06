@@ -293,6 +293,19 @@ class FlutterBluePlusTransport extends DeviceTransport {
     return c.onValueReceived;
   }
 
+  /// Every value this pendant notifies on [characteristicUuid], for passive
+  /// listeners next to Omi's own subscription (the button parser). Enables
+  /// nothing (Omi's connection does that), costs no GATT op, and keeps
+  /// working across reconnects (it follows the device, not a characteristic
+  /// handle).
+  Stream<List<int>> watchNotifications(String characteristicUuid) {
+    final uuid = Guid(characteristicUuid);
+    return FlutterBluePlus.events.onCharacteristicReceived
+        .where((e) => e.error == null && e.device.remoteId == _device.remoteId)
+        .where((e) => e.characteristic.characteristicUuid == uuid)
+        .map((e) => e.value);
+  }
+
   @override
   Future<List<int>> readCharacteristic(String serviceUuid, String characteristicUuid) {
     final c = _charFor(serviceUuid, characteristicUuid);

@@ -32,3 +32,10 @@ String clock(int ms) {
   final t = DateTime.fromMillisecondsSinceEpoch(ms);
   return '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 }
+
+/// Epoch ms → `Sat 5 Dec 09:41` (phone time; `Today · …` for today).
+String dateTimeLabel(int ms, {DateTime? now}) {
+  final t = DateTime.fromMillisecondsSinceEpoch(ms);
+  final day = '${t.year}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
+  return '${formatDay(day, now: now)} ${clock(ms)}';
+}

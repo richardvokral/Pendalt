@@ -92,6 +92,7 @@ Source repo: `BasedHardware/omi`, the `app/` Flutter project. **Verified against
 | `app/lib/services/devices/transports/device_transport.dart` | Interface kept verbatim → `app/lib/ble/device_transport.dart`. |
 | `app/lib/services/devices/device_connection.dart` | Trimmed to a shim base → `app/lib/ble/device_connection.dart`. |
 | `app/lib/services/devices/transports/native_ble_transport.dart` | **Not reused** (native/Pigeon). Replaced by our `app/lib/ble/flutter_blue_plus_transport.dart`. |
+| `limitless_connection.dart` → `_tryParseButtonStatus` | Copied (attributed) → `app/lib/ble/button_events.dart`, keeping every button event (the verbatim class drops all but double presses); runs on the same notifications next to it. |
 
 - **BLE library: `flutter_blue_plus`** (our choice; pinned `2.3.9`). ⚠️ v2.x is
   **dual-licensed** — `connect()` requires a `License`; we use `License.nonprofit`.
@@ -168,7 +169,7 @@ lib/
 ├── recording/      # continuous append-only store, SQLite index, timestamp stitching, segmenter
 ├── sync/           # M2: day catalog, local cutting, upload ledger, sync service, server day models
 ├── api/            # M2: device API client + connection code (ServerLink)
-├── ui/             # tabs: Days (server summaries), Pendant (M0/M1 debug harness), Settings
+├── ui/             # tabs: Days (server summaries), Pendant (M0/M1 debug harness + pendant guide), Settings
 ├── app_services.dart # app-wide controller, remembered pendant, sync
 └── main.dart
 web/                # M2: Next.js (Vercel) + Drizzle (Neon). Admin, providers, API. See web/README.md

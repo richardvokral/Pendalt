@@ -51,6 +51,40 @@ enum RoundEnd {
   failedToStart,
 }
 
+/// Pages the pendant holds but does not send: its download began past its
+/// oldest page, at [resumedAt], and [missing] of the pages [from]..[to] are
+/// not on the phone. Until they are freed, no page after them can be freed.
+class ResumeGap {
+  final int from;
+  final int to;
+  final int missing;
+  final int resumedAt;
+
+  /// When the page at [resumedAt] was recorded (the pendant's clock), if known:
+  /// the missing pages are older.
+  final int? resumedAtMs;
+
+  const ResumeGap({
+    required this.from,
+    required this.to,
+    required this.missing,
+    required this.resumedAt,
+    this.resumedAtMs,
+  });
+
+  bool covers(int index) => index >= from && index <= to;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ResumeGap && other.from == from && other.to == to && other.missing == missing;
+
+  @override
+  int get hashCode => Object.hash(from, to, missing);
+
+  @override
+  String toString() => 'pages $from..$to ($missing not on the phone; the download resumed at $resumedAt)';
+}
+
 /// What one download round did (logged).
 class OffloadRound {
   final int number;
@@ -111,6 +145,13 @@ class OffloadRound {
 /// that arrived after the previous round's last ACK). Anything unexpected (no
 /// storage status, numbering that doesn't match the status, pages without an
 /// index) stops freeing for the round and is logged.
+///
+/// **Pages the pendant never sends.** Seen on the device: downloads on every
+/// new connection began at 20596 while the oldest page was 20536, so the
+/// phone never got 20536..20595 and nothing could be freed. Such a gap is
+/// reported ([resumeGap], [onResumeGap]); only if the person approves it
+/// ([approvedGap], the Pendant tab's confirmation) are exactly those pages
+/// freed along with the saved ones after them.
 class BacklogOffloader {
   final BacklogPendant pendant;
 
@@ -134,6 +175,15 @@ class BacklogOffloader {
   /// Progress text while running, null when done.
   final void Function(String? progress)? onProgress;
 
+  /// The pendant resumed its download past pages the phone doesn't have
+  /// ([ResumeGap]), or (null) such a gap is gone.
+  final void Function(ResumeGap? gap)? onResumeGap;
+
+  /// Pages the person agreed to free although the phone doesn't have them
+  /// (a [resumeGap] shown to them). Only this exact range, only while the
+  /// pendant still holds it; read on every tick.
+  ResumeGap? approvedGap;
+
   final Future<void> Function(Duration) _sleep;
   final int Function() _now;
 
@@ -148,6 +198,8 @@ class BacklogOffloader {
     this.maxRounds = 10,
     this.settle = const Duration(seconds: 5),
     this.onProgress,
+    this.onResumeGap,
+    this.approvedGap,
     Future<void> Function(Duration)? sleep,
     int Function()? nowMs,
   })  : _sleep = sleep ?? ((d) => Future<void>.delayed(d)),
@@ -170,6 +222,19 @@ class BacklogOffloader {
   // connect). Pages delivered but not yet checked, and pages provably saved.
   final Set<int> _unchecked = {};
   final Set<int> _saved = {};
+
+  /// A round's page numbers matched the storage status, and the link has not
+  /// dropped since: pages saved earlier may be freed before this round's
+  /// first page arrives.
+  bool _numberingTrusted = false;
+
+  // The lowest page of the current round and its timestamp.
+  int? _roundLowest;
+  int? _roundLowestAtMs;
+
+  /// The last [ResumeGap] found, until the pendant no longer holds it.
+  ResumeGap? get resumeGap => _gap;
+  ResumeGap? _gap;
 
   /// Write failures counted by the last check, or null if unknown (no check
   /// yet, or the flush failed): pages delivered before the next check are then
@@ -209,7 +274,8 @@ class BacklogOffloader {
   ///
   /// Pages still in flight when a round switches back to live arrive after it;
   /// they are checked and freed in a later round.
-  void onPage(int? index) {
+  /// [timestampMs]: when the pendant recorded the page, if valid.
+  void onPage(int? index, {int? timestampMs}) {
     if (_downloading) {
       _lastPageAtMs = _now();
       if (index == null) {
@@ -217,6 +283,10 @@ class BacklogOffloader {
       } else {
         _roundPages.add(index);
         _unchecked.add(index);
+        if (_roundLowest == null || index < _roundLowest!) {
+          _roundLowest = index;
+          _roundLowestAtMs = timestampMs;
+        }
       }
       return;
     }
@@ -250,6 +320,7 @@ class BacklogOffloader {
       onProgress?.call('checking pendant storage');
       var status = await pendant.storageStatus();
       Logger.info('BacklogOffloader: $reason; pendant storage: ${describeStatus(status)}');
+      _forgetGapsNotOn(status?['oldest_flash_page'], status?['newest_flash_page']);
       for (var n = 1; n <= maxRounds && !_cancel && !_linkLost; n++) {
         final waiting = pagesWaiting(status);
         if (!(manual && n == 1)) {
@@ -275,6 +346,7 @@ class BacklogOffloader {
         if (_cancel || _linkLost) break;
         final after = await pendant.storageStatus();
         Logger.info('BacklogOffloader: after round $n: ${describeStatus(after)}');
+        _forgetGapsNotOn(after?['oldest_flash_page'], after?['newest_flash_page']);
         final oldestBefore = status?['oldest_flash_page'];
         final oldestAfter = after?['oldest_flash_page'];
         if (oldestBefore == null || oldestAfter == null || oldestAfter <= oldestBefore) {
@@ -320,6 +392,8 @@ class BacklogOffloader {
     final oldest = status?['oldest_flash_page'];
     final newest = status?['newest_flash_page'];
     _roundPages.clear();
+    _roundLowest = null;
+    _roundLowestAtMs = null;
     _pagesWithoutIndex = 0;
     _lastPageAtMs = null;
     _interrupted = false;
@@ -336,6 +410,7 @@ class BacklogOffloader {
           '$lateProblem (the pendant keeps them)');
     }
     _forgetPagesNotOn(oldest, newest);
+    _forgetGapsNotOn(oldest, newest);
 
     String? notFreed;
     if (oldest == null) notFreed = 'no storage status, so the first page to free is unknown';
@@ -361,7 +436,10 @@ class BacklogOffloader {
     int? ackable; // highest page with every page from `oldest` up to it saved
     int? first;
     RoundEnd? end;
-    var numberingFits = false;
+    // Pages saved in earlier rounds of this link may be freed before this
+    // round's first page; the first page is checked again below.
+    var numberingFits = _numberingTrusted && oldest != null;
+    var approvedLogged = false;
     while (end == null) {
       await _sleep(tick);
       pendant.releaseDownloadedPages();
@@ -379,13 +457,26 @@ class BacklogOffloader {
         // stopped, so the first page can be past `oldest`; never before it, and
         // never past what it had stored (+1: a page recorded since the status).
         numberingFits = first >= oldest && (newest == null || first <= newest + 1);
+        _numberingTrusted = numberingFits;
         if (!numberingFits) {
           notFreed ??= 'the download started at page $first but the pendant reports $oldest..$newest';
           Logger.warning('BacklogOffloader: $notFreed (page numbering differs?); not freeing pages');
         } else if (first > oldest) {
           final missing = _countMissing(oldest, first - 1);
+          final approved = approvedGap;
+          final covered = approved != null && approved.from <= oldest && approved.to >= first - 1;
           Logger.info('BacklogOffloader: the pendant resumed its download at page $first; '
-              'pages $oldest..${first - 1} ${missing == 0 ? 'were saved earlier' : 'include $missing not on the phone'}');
+              'pages $oldest..${first - 1} ${missing == 0 ? 'were saved earlier' : 'include $missing not on the phone'}'
+              '${missing > 0 && covered ? ' (approved to free)' : ''}');
+          if (missing > 0) {
+            _setGap(ResumeGap(
+              from: oldest,
+              to: first - 1,
+              missing: missing,
+              resumedAt: first,
+              resumedAtMs: first == _roundLowest ? _roundLowestAtMs : null,
+            ));
+          }
         }
       }
 
@@ -394,12 +485,23 @@ class BacklogOffloader {
       if (_pagesWithoutIndex > 0) notFreed ??= '$_pagesWithoutIndex pages came without an index';
       if (oldest != null) {
         var h = ackable ?? oldest - 1;
-        while (_saved.contains(h + 1)) {
+        while (_freeable(h + 1)) {
           h++;
         }
         if (h >= oldest) ackable = h;
       }
       if (notFreed == null && numberingFits && !_linkLost && ackable != null && (acked == null || ackable > acked)) {
+        final approved = approvedGap;
+        if (!approvedLogged && approved != null && oldest != null && oldest <= approved.to) {
+          final from = math.max(oldest, approved.from);
+          final upTo = math.min(ackable, approved.to);
+          final unsaved = upTo >= from ? _countMissing(from, upTo) : 0;
+          if (unsaved > 0) {
+            approvedLogged = true;
+            Logger.warning('BacklogOffloader: freeing pages $from..$upTo although $unsaved of them are not on the '
+                'phone: the pendant never sends them, and freeing them was approved on the Pendant tab');
+          }
+        }
         await pendant.acknowledge(ackable);
         acked = ackable;
       }
@@ -433,7 +535,7 @@ class BacklogOffloader {
         final next = upTo + 1;
         final missing = [
           for (var i = next; i <= maxIndex && i <= next + 50; i++)
-            if (!_saved.contains(i)) i
+            if (!_freeable(i)) i
         ].take(5).toList();
         notFreed = first != null && next < first
             ? 'page $next is not on the phone: the pendant resumed its download at page $first '
@@ -503,9 +605,39 @@ class BacklogOffloader {
       Logger.warning('BacklogOffloader: page $highest was saved but the pendant now reports $oldest..$newest; '
           'its page numbers changed, so earlier saved pages are not freed without downloading them again');
       _saved.clear();
+      _numberingTrusted = false;
       return;
     }
     _saved.removeWhere((i) => i < oldest);
+  }
+
+  /// Saved, or approved to free although not on the phone ([approvedGap]).
+  bool _freeable(int index) => _saved.contains(index) || (approvedGap?.covers(index) ?? false);
+
+  void _setGap(ResumeGap gap) {
+    if (gap == _gap) return;
+    _gap = gap;
+    onResumeGap?.call(gap);
+  }
+
+  /// A gap (found or approved) the pendant no longer holds is done: its
+  /// pages were freed. One past the pendant's newest page means its numbering
+  /// changed, so an approval no longer says which pages.
+  void _forgetGapsNotOn(int? oldest, int? newest) {
+    if (oldest == null || newest == null) return;
+    final approved = approvedGap;
+    if (approved != null && (oldest > approved.to || approved.to > newest)) {
+      Logger.info(oldest > approved.to
+          ? 'BacklogOffloader: the approved pages ${approved.from}..${approved.to} are freed'
+          : 'BacklogOffloader: the pendant now reports $oldest..$newest, so the approval to free '
+              '${approved.from}..${approved.to} no longer applies');
+      approvedGap = null;
+    }
+    final gap = _gap;
+    if (gap != null && (oldest > gap.to || gap.to > newest)) {
+      _gap = null;
+      onResumeGap?.call(null);
+    }
   }
 
   int _countMissing(int from, int to) {
@@ -523,6 +655,8 @@ class BacklogOffloader {
 
   /// The Bluetooth link dropped: end the round without freeing anything more.
   void linkLost() {
+    // A new link: page numbers are checked against the status again first.
+    _numberingTrusted = false;
     if (_running) {
       _linkLost = true;
       Logger.warning('BacklogOffloader: link lost during the offload');

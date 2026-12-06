@@ -121,6 +121,25 @@ it sends its backlog.
    it back. (The next app start connects again: only Forget stops that.)
 4. ⋮ → **Forget pendant** → Pendant `none`, and the next start does not connect.
 
+### 5a. Stuck pages and the button
+
+1. **Stuck pages.** After a backlog download, if the pendant skipped pages the
+   phone doesn't have, the Pendant tab shows a red card `Pages 20536–20595
+   are stuck…`. **Free these pages…** explains what is lost (audio older than
+   the time shown) and asks. After **Free them**: Backlog shows a round, and
+   when it is `idle`, ⋮ → **Pendant storage** shows the oldest page past the
+   card's range (and far fewer used pages); the card disappears. The next
+   reconnect's download should take seconds, not minutes. The log says
+   `freeing pages … approved on the Pendant tab`.
+2. **Button.** While connected, press the pendant's button briefly once,
+   then twice quickly. The **Button** row shows `short press at hh:mm · n
+   today` (or another kind). If nothing changes, the pendant does not send
+   presses in this mode: the log (admin → Logs) has no `PendantButton` line.
+   Don't try the long press (2 s) unless you want to see whether it switches
+   the pendant off; it is logged too if it arrives.
+3. **Guide:** the **?** icon on the Pendant tab opens the pendant guide (LED,
+   button, restart, factory reset).
+
 ## 6. M2: sync with the web
 
 Setup (once): web admin → **Devices** → create a token → **Copy** the
@@ -180,6 +199,7 @@ App-private storage (`/data/data/com.pendalt.pendant_lifelog/app_flutter/`):
 | `exports/<day>-<window>.ogg` | Playable exports (safe to delete; re-export any time) |
 | `logs/capture-<yyyy-MM-dd>.log` | App log, kept 7 days |
 | `settings.json` | Auto-offload switch, remembered pendant, server address + device token |
+| `marks/<yyyy-MM-dd>.jsonl` | The pendant's button presses that day (time, kind), one per line |
 | `sync/log-outbox.json` | Log lines waiting to go to the server (web admin → Logs) |
 | `sync/catalog.json` | Which days and hours have audio (rebuilt from the index files if deleted) |
 | `sync/state.json` | What has been uploaded (deleting it only means re-sending; the server skips what it has) |

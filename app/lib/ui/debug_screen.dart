@@ -14,10 +14,13 @@ import '../ble/ble_constants.dart';
 import '../ble/ble_logging.dart';
 import '../ble/ble_types.dart';
 import '../build_info.dart';
+import '../recording/backlog_offloader.dart';
 import '../recording/pendant_link.dart';
 import '../recording/recording_controller.dart';
 import '../recording/recording_store.dart';
 import '../recording/session_exporter.dart';
+import 'format.dart';
+import 'pendant_guide_screen.dart';
 
 /// Export work runs off the UI isolate; a top-level function so the closure
 /// captures only these (sendable) arguments.
@@ -295,6 +298,64 @@ class _DebugScreenState extends State<DebugScreen> {
     );
   }
 
+  /// The pendant holds pages it never sends: nothing after them can be freed
+  /// until the person agrees to free them too.
+  Widget _resumeGapCard(ResumeGap gap) {
+    final scheme = Theme.of(context).colorScheme;
+    return Card(
+      color: scheme.errorContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 4, 0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Pages ${gap.from}–${gap.to} are stuck: the pendant never sends them (${gap.missing} not on the phone), '
+              'so no page after them can be freed and every download starts again at ${gap.resumedAt}.',
+              style: TextStyle(color: scheme.onErrorContainer),
+            ),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(onPressed: () => _confirmFreeGap(gap), child: const Text('Free these pages…')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmFreeGap(ResumeGap gap) async {
+    if (!_controller.autoOffload.value) {
+      _snack('Turn on Auto-offload first: it is what frees pages on the pendant');
+      return;
+    }
+    final at = gap.resumedAtMs;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Free ${gap.missing} pages the phone doesn\'t have?'),
+        content: Text(
+          'Pages ${gap.from}–${gap.to} are on the pendant but not on the phone, and the pendant never sends them: '
+          'every download starts at page ${gap.resumedAt}'
+          '${at == null ? '' : ', recorded ${dateTimeLabel(at)}'}. Their audio is older than that.\n\n'
+          'Freeing deletes them from the pendant for good; that audio is lost. Then the pendant can also free '
+          'everything the phone already has, and downloads become short again.\n\n'
+          'Nothing else changes: pages the phone doesn\'t have are never freed without asking.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Free them')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    unawaited(_controller.freeResumeGap(gap));
+    _snack('Freeing: see Backlog above; the card goes once the pendant has freed them');
+  }
+
+  void _openGuide() =>
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const PendantGuideScreen()));
+
   void _snack(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -310,6 +371,11 @@ class _DebugScreenState extends State<DebugScreen> {
           child: Text('build $pendaltBuild', style: Theme.of(context).textTheme.labelSmall),
         ),
         actions: [
+          IconButton(
+            tooltip: 'Pendant guide (LED, button, restart)',
+            icon: const Icon(Icons.help_outline),
+            onPressed: _openGuide,
+          ),
           PopupMenuButton<VoidCallback>(
             onSelected: (action) => action(),
             itemBuilder: (_) => [
@@ -321,85 +387,88 @@ class _DebugScreenState extends State<DebugScreen> {
           ),
         ],
       ),
-      body: Padding(
+      // Scrolls as a whole: the status card, the stuck-pages card and the
+      // scan results don't fit every screen.
+      body: ListView(
         padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            _statusCard(),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: _scanning ? null : _scan,
-                    icon: const Icon(Icons.bluetooth_searching),
-                    label: Text(_scanning ? 'Scanning…' : 'Scan'),
-                  ),
+        children: [
+          _statusCard(),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _scanning ? null : _scan,
+                  icon: const Icon(Icons.bluetooth_searching),
+                  label: Text(_scanning ? 'Scanning…' : 'Scan'),
                 ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: ValueListenableBuilder<PendantLinkState>(
-                    valueListenable: _pendant.state,
-                    builder: (_, state, _) => switch (state) {
-                      PendantLinkState.none => const OutlinedButton(onPressed: null, child: Text('No pendant yet')),
-                      PendantLinkState.off || PendantLinkState.noPermission => OutlinedButton.icon(
-                          onPressed: _reconnect,
-                          icon: const Icon(Icons.link),
-                          label: const Text('Connect'),
-                        ),
-                      _ => OutlinedButton.icon(
-                          onPressed: _disconnect,
-                          icon: const Icon(Icons.link_off),
-                          label: const Text('Disconnect'),
-                        ),
-                    },
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _controller.startBacklogSync,
-                    icon: const Icon(Icons.download),
-                    label: const Text('Pull backlog'),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: _controller.stopBacklogSync,
-                    icon: const Icon(Icons.stream),
-                    label: const Text('Live mode'),
-                  ),
-                ),
-              ],
-            ),
-            ValueListenableBuilder<bool>(
-              valueListenable: _controller.autoOffload,
-              builder: (_, on, _) => SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                dense: true,
-                title: const Text('Auto-offload pendant'),
-                subtitle: const Text('Pull backlog on every (re)connect; free pages once saved'),
-                value: on,
-                onChanged: _setAutoOffload,
               ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: ValueListenableBuilder<PendantLinkState>(
+                  valueListenable: _pendant.state,
+                  builder: (_, state, _) => switch (state) {
+                    PendantLinkState.none => const OutlinedButton(onPressed: null, child: Text('No pendant yet')),
+                    PendantLinkState.off || PendantLinkState.noPermission => OutlinedButton.icon(
+                        onPressed: _reconnect,
+                        icon: const Icon(Icons.link),
+                        label: const Text('Connect'),
+                      ),
+                    _ => OutlinedButton.icon(
+                        onPressed: _disconnect,
+                        icon: const Icon(Icons.link_off),
+                        label: const Text('Disconnect'),
+                      ),
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _controller.startBacklogSync,
+                  icon: const Icon(Icons.download),
+                  label: const Text('Pull backlog'),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _controller.stopBacklogSync,
+                  icon: const Icon(Icons.stream),
+                  label: const Text('Live mode'),
+                ),
+              ),
+            ],
+          ),
+          ValueListenableBuilder<bool>(
+            valueListenable: _controller.autoOffload,
+            builder: (_, on, _) => SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('Auto-offload pendant'),
+              subtitle: const Text('Pull backlog on every (re)connect; free pages once saved'),
+              value: on,
+              onChanged: _setAutoOffload,
             ),
-            OutlinedButton.icon(
-              onPressed: _exporting ? null : _exportAndCheck,
-              icon: const Icon(Icons.fact_check),
-              label: Text(_exporting ? 'Exporting…' : 'Export & check'),
-            ),
-            if (_exporting) const LinearProgressIndicator(),
-            const Divider(height: 28),
-            Text('Nearby devices', style: Theme.of(context).textTheme.titleMedium),
-            Expanded(child: _deviceList()),
-          ],
-        ),
+          ),
+          ValueListenableBuilder<ResumeGap?>(
+            valueListenable: _controller.resumeGap,
+            builder: (_, gap, _) => gap == null ? const SizedBox.shrink() : _resumeGapCard(gap),
+          ),
+          OutlinedButton.icon(
+            onPressed: _exporting ? null : _exportAndCheck,
+            icon: const Icon(Icons.fact_check),
+            label: Text(_exporting ? 'Exporting…' : 'Export & check'),
+          ),
+          if (_exporting) const LinearProgressIndicator(),
+          const Divider(height: 28),
+          Text('Nearby devices', style: Theme.of(context).textTheme.titleMedium),
+          ..._deviceTiles(),
+        ],
       ),
     );
   }
@@ -448,6 +517,16 @@ class _DebugScreenState extends State<DebugScreen> {
               valueListenable: _controller.backlog,
               builder: (_, progress, _) => _kv('Backlog', progress ?? 'idle'),
             ),
+            ListenableBuilder(
+              listenable: Listenable.merge([_controller.lastButton, _controller.buttonPressesToday]),
+              builder: (_, _) {
+                final last = _controller.lastButton.value;
+                final today = _controller.buttonPressesToday.value;
+                return _kv('Button', last == null
+                    ? 'no press seen yet'
+                    : '${last.event.label} at ${clock(last.atMs)} · $today today');
+              },
+            ),
             ValueListenableBuilder<String?>(
               valueListenable: _controller.sessionDir,
               builder: (_, dir, _) => _kv('Session', dir ?? '—'),
@@ -480,29 +559,29 @@ class _DebugScreenState extends State<DebugScreen> {
         ),
       );
 
-  Widget _deviceList() {
+  List<Widget> _deviceTiles() {
     final visible = _results.where((r) => r.device.platformName.isNotEmpty).toList()
       ..sort((a, b) => b.rssi.compareTo(a.rssi));
     if (visible.isEmpty) {
-      return const Center(child: Text('No named devices yet — tap Scan'));
+      return const [
+        Padding(padding: EdgeInsets.symmetric(vertical: 24), child: Center(child: Text('No named devices yet — tap Scan'))),
+      ];
     }
-    return ListView.builder(
-      itemCount: visible.length,
-      itemBuilder: (_, i) {
-        final r = visible[i];
-        final isPendant = r.advertisementData.serviceUuids
-            .any((g) => g.str128.toLowerCase() == limitlessServiceUuid.toLowerCase());
-        return ListTile(
-          leading: Icon(isPendant ? Icons.sensors : Icons.bluetooth,
-              color: isPendant ? Colors.teal : null),
+    return [
+      for (final r in visible)
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(_isPendant(r) ? Icons.sensors : Icons.bluetooth, color: _isPendant(r) ? Colors.teal : null),
           title: Text(r.device.platformName),
           subtitle: Text('${r.device.remoteId.str}   rssi ${r.rssi}'
-              '${isPendant ? '   • Limitless' : ''}'),
+              '${_isPendant(r) ? '   • Limitless' : ''}'),
           trailing: FilledButton(onPressed: () => _connect(r.device), child: const Text('Connect')),
-        );
-      },
-    );
+        ),
+    ];
   }
+
+  static bool _isPendant(ScanResult r) =>
+      r.advertisementData.serviceUuids.any((g) => g.str128.toLowerCase() == limitlessServiceUuid.toLowerCase());
 }
 
 /// Plays an exported .ogg (Android decodes Ogg Opus natively) with a seek

@@ -1,14 +1,18 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../ble/ble_constants.dart';
 import '../ble/ble_logging.dart';
 import '../ble/ble_types.dart';
+import '../ble/button_events.dart';
 import '../ble/flutter_blue_plus_transport.dart';
 import '../ble/limitless_connection.dart';
 import 'audio_frame.dart';
 import 'backlog_offloader.dart';
+import 'button_marks.dart';
 import 'capture_settings.dart';
 import 'frame_factory.dart';
 import 'recording_store.dart';
@@ -41,9 +45,11 @@ class RecordingController {
   FrameFactory? _frames;
   BacklogOffloader? _offloader;
   CaptureSettings? _settings;
+  ButtonMarks? _marks;
 
   StreamSubscription? _audioSub;
   StreamSubscription? _flashSub;
+  StreamSubscription<List<int>>? _buttonSub;
   Timer? _liveStatsTimer;
   Timer? _storageStatusTimer;
   Timer? _offloadTimer;
@@ -83,14 +89,39 @@ class RecordingController {
   final ValueNotifier<String?> sessionDir = ValueNotifier(null);
   final ValueNotifier<String> status = ValueNotifier('idle');
 
+  /// Pages the pendant holds but never sends, so nothing after them can be
+  /// freed ([ResumeGap]); null when there are none (or none seen yet).
+  final ValueNotifier<ResumeGap?> resumeGap = ValueNotifier(null);
+
+  /// The gap the person agreed to free (the Pendant tab), until it is freed;
+  /// handed to the offloader of every connect.
+  ResumeGap? _approvedGap;
+
+  /// The pendant's last button press, and how many came today (Pendant tab).
+  final ValueNotifier<ButtonMark?> lastButton = ValueNotifier(null);
+  final ValueNotifier<int> buttonPressesToday = ValueNotifier(0);
+  String? _pressDay;
+
   RecordingSession? get session => _store?.session;
 
-  /// Load the saved settings ([settings] if the app already has them). Call
-  /// once before [connect].
-  Future<void> init({CaptureSettings? settings}) async {
-    _settings = settings ?? await CaptureSettings.load(await getApplicationDocumentsDirectory());
+  /// Load the saved settings ([settings] if the app already has them) and
+  /// today's button presses. Call once before [connect].
+  Future<void> init({CaptureSettings? settings, Directory? docs}) async {
+    final dir = docs ?? await getApplicationDocumentsDirectory();
+    _settings = settings ?? await CaptureSettings.load(dir);
     autoOffload.value = _settings!.autoOffload;
     Logger.info('RecordingController: auto-offload ${autoOffload.value ? 'on' : 'off'}');
+    final marks = ButtonMarks(dir);
+    _marks = marks;
+    try {
+      final today = RecordingStore.dayId(DateTime.now());
+      final pressed = await marks.forDay(today);
+      _pressDay = today;
+      buttonPressesToday.value = pressed.length;
+      lastButton.value = pressed.isEmpty ? null : pressed.last;
+    } catch (e, st) {
+      Logger.warning('RecordingController: reading today\'s button presses failed: $e\n$st');
+    }
   }
 
   /// Connect to [deviceId], run the handshake, and start capturing.
@@ -111,6 +142,11 @@ class RecordingController {
       _frames = FrameFactory(streamEpochMs: DateTime.now().millisecondsSinceEpoch);
 
       _transport = FlutterBluePlusTransport(deviceId, requiresBond: true);
+      _buttonSub = _transport!.watchNotifications(limitlessRxCharUuid).listen(
+            _onRxForButton,
+            onError: (Object e, StackTrace st) =>
+                Logger.warning('RecordingController: watching for button presses failed: $e\n$st'),
+          );
       final conn = LimitlessDeviceConnection(_transport!);
       _conn = conn;
       _offloader = BacklogOffloader(
@@ -118,6 +154,8 @@ class RecordingController {
         flushAndCountWriteFailures: _flushAndCountWriteFailures,
         freePages: autoOffload.value,
         onProgress: (p) => backlog.value = p,
+        onResumeGap: _onResumeGap,
+        approvedGap: _approvedGap,
       );
 
       await conn.connect(onConnectionStateChanged: _onConnectionStateChanged);
@@ -271,7 +309,65 @@ class RecordingController {
     frames.forEach(_ingest);
     // After the frames are queued for writing: the offloader frees a page
     // only once a later flush has completed.
-    _offloader?.onPage(page['index'] as int?);
+    final ts = page['timestamp_ms'];
+    _offloader?.onPage(page['index'] as int?,
+        timestampMs: ts is int && ts >= kMinValidTimestampMs ? ts : null);
+  }
+
+  /// Button presses come on the same RX notifications as audio. Omi's
+  /// connection keeps only double presses, so they are read here as well
+  /// ([parseButtonEvent]), logged and kept as marks ([ButtonMarks]).
+  void _onRxForButton(List<int> data) {
+    final PendantButtonEvent? event;
+    try {
+      event = parseButtonEvent(data);
+    } catch (e, st) {
+      Logger.warning('RecordingController: reading a button event from ${data.length} bytes failed: $e\n$st');
+      return;
+    }
+    if (event == null) return;
+    final mark = ButtonMark(DateTime.now().millisecondsSinceEpoch, event);
+    final bytes = data.take(40).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+    Logger.info('PendantButton: ${event.label} (notification: $bytes${data.length > 40 ? ' …' : ''})');
+    final day = RecordingStore.dayId(DateTime.fromMillisecondsSinceEpoch(mark.atMs));
+    if (day != _pressDay) {
+      _pressDay = day;
+      buttonPressesToday.value = 0;
+    }
+    buttonPressesToday.value++;
+    lastButton.value = mark;
+    final marks = _marks;
+    if (marks == null) {
+      Logger.error('RecordingController: init() did not run; button press not saved: $mark');
+      return;
+    }
+    marks.add(mark).catchError((Object e, StackTrace st) {
+      Logger.error('RecordingController: saving the button press ($mark) failed: $e\n$st');
+    });
+  }
+
+  void _onResumeGap(ResumeGap? gap) {
+    resumeGap.value = gap;
+    // Gone: freed, or the pendant's numbering changed (the offloader drops
+    // the approval then too).
+    if (gap == null) _approvedGap = _offloader?.approvedGap;
+  }
+
+  /// "Free these pages" (Pendant tab, after a confirmation): free [gap], the
+  /// pages the pendant holds but never sends, and the saved pages after them.
+  /// The phone does not have the audio in [gap]; it is deleted on the pendant.
+  Future<void> freeResumeGap(ResumeGap gap) async {
+    Logger.warning('RecordingController: Free pages button: approved freeing $gap '
+        '(audio the phone does not have; the pendant never sends it)');
+    _approvedGap = gap;
+    final offloader = _offloader;
+    if (offloader == null) {
+      Logger.warning('RecordingController: not connected; the pages are freed after the next connect');
+      return;
+    }
+    offloader.approvedGap = gap;
+    _offloadTimer?.cancel();
+    await offloader.offload(reason: 'Free pages button', manual: true);
   }
 
   void _ingest(AudioFrame frame) {
@@ -386,8 +482,10 @@ class RecordingController {
     _offloader = null;
     await _audioSub?.cancel();
     await _flashSub?.cancel();
+    await _buttonSub?.cancel();
     _audioSub = null;
     _flashSub = null;
+    _buttonSub = null;
     _flushLiveBurst(); // a burst still waiting for its timer is stored, not lost
     _logLiveStats();
     try {
@@ -423,6 +521,9 @@ class RecordingController {
     autoOffload.dispose();
     sessionDir.dispose();
     status.dispose();
+    resumeGap.dispose();
+    lastButton.dispose();
+    buttonPressesToday.dispose();
   }
 }
 
