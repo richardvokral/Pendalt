@@ -5,6 +5,7 @@ import { and, eq, gt, inArray, lt, sql } from "drizzle-orm";
 import { chunks, days, transcripts } from "@/db/schema";
 import type { Db } from "@/db/types";
 import { audioStoreOf, currentAudioStore } from "./audio-store";
+import { logServer } from "./logs";
 import { getSettings } from "./settings";
 import { dayKey } from "./time";
 
@@ -101,7 +102,7 @@ export async function ingestChunk(
         await (await audioStoreOf(db, secret, userId, c.audioStore, opts.fetch)).delete(c.audioKey);
       } catch (e) {
         // The row is gone; an orphaned object only costs space. Logged, not fatal.
-        console.warn(`ingestChunk: could not delete replaced audio ${c.audioKey}:`, e);
+        await logServer(db, userId, "warning", `ingestChunk: could not delete replaced audio ${c.audioKey}`, e);
       }
     }
   }

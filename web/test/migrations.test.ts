@@ -33,7 +33,7 @@ describe("migrations", () => {
       (r) => r.tablename,
     );
     expect(tables).toEqual([
-      "audio_objects", "chunks", "conversations", "days", "device_tokens", "leases",
+      "audio_objects", "chunks", "conversations", "days", "device_tokens", "leases", "logs",
       "provider_keys", "summaries", "transcripts", "user_settings", "users",
     ]);
 

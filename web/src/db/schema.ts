@@ -281,3 +281,30 @@ export const leases = pgTable(
   },
   (t) => [primaryKey({ name: "leases_pk", columns: [t.userId, t.name] })],
 );
+
+/**
+ * Problems and events from the server and the phone, newest first, so they
+ * can be read in one place (admin → Logs, or SQL). Kept for 30 days.
+ */
+export const logs = pgTable(
+  "logs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** 'server' or 'app'. */
+    source: text("source").notNull(),
+    /** The phone that sent it (app entries). */
+    deviceId: uuid("device_id").references(() => deviceTokens.id, { onDelete: "set null" }),
+    /** 'debug' | 'info' | 'warning' | 'error'. */
+    level: text("level").notNull(),
+    /** When it happened (the phone's clock for app entries). */
+    at: timestamp("at", { withTimezone: true }).notNull(),
+    message: text("message").notNull(),
+    /** Details: where, stack, ids, app build. */
+    context: jsonb("context"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("logs_user_at_idx").on(t.userId, t.at)],
+);

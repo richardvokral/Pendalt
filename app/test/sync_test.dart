@@ -6,11 +6,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:pendant_lifelog/api/pendalt_api.dart';
+import 'package:pendant_lifelog/ble/ble_logging.dart';
 import 'package:pendant_lifelog/recording/audio_frame.dart';
 import 'package:pendant_lifelog/recording/capture_settings.dart';
 import 'package:pendant_lifelog/recording/recording_store.dart';
 import 'package:pendant_lifelog/sync/chunker.dart';
 import 'package:pendant_lifelog/sync/day_catalog.dart';
+import 'package:pendant_lifelog/sync/log_outbox.dart';
 import 'package:pendant_lifelog/sync/sync_ledger.dart';
 import 'package:pendant_lifelog/sync/sync_service.dart';
 
@@ -33,6 +35,8 @@ class FakeServer {
   final List<String> requests = [];
   int uploads = 0;
   String? failWith; // 'network' | 'unauthorized'
+  final List<Map<String, dynamic>> logBatches = [];
+  bool failLogs = false;
   bool Function(int startMs)? reject;
 
   int get frames => chunks.fold(0, (n, c) => n + c['frames']!);
@@ -85,6 +89,12 @@ class FakeServer {
     }
     if (r.method == 'GET' && path.startsWith('/api/v1/days/')) return http.Response(jsonEncode({'error': 'no audio'}), 404);
     if (r.method == 'POST' && path.endsWith('/summarize')) return http.Response(jsonEncode({'ok': true}), 202);
+    if (r.method == 'POST' && path == '/api/v1/logs') {
+      if (failLogs) return http.Response(jsonEncode({'error': 'server error'}), 500);
+      final body = jsonDecode(r.body) as Map<String, dynamic>;
+      logBatches.add(body);
+      return http.Response(jsonEncode({'stored': (body['entries'] as List).length}), 200);
+    }
     if (r.method == 'GET' && path == '/api/v1/ping') return http.Response(jsonEncode({'ok': true, 'device': 'Pixel'}), 200);
     return http.Response('not found', 404);
   }
@@ -212,6 +222,42 @@ void main() {
       await sync.load();
     });
     tearDown(() => sync.dispose());
+
+    test("sends the app's log lines after a pass, and soon after an error line", () async {
+      final box = await LogOutbox.load(tmp);
+      final withLogs = SyncService(
+        baseDir: tmp,
+        settings: settings,
+        offloadRunning: () => false,
+        httpClient: MockClient(server.handle),
+        logs: box,
+        errorLogDelay: const Duration(milliseconds: 50),
+      );
+      addTearDown(withLogs.dispose);
+      await withLogs.load();
+      LogRecord line(String level, String msg) => LogRecord(DateTime.now(), level, msg);
+
+      box.add(line('info', 'RecordingController: reconnected'));
+      await withLogs.syncNow();
+      expect(box.pending, 0);
+      final first = server.logBatches.single;
+      expect(first['app'], containsPair('build', 'local'));
+      expect((first['entries'] as List).single, containsPair('message', 'RecordingController: reconnected'));
+
+      // The server fails: the lines wait for the next pass.
+      server.failLogs = true;
+      box.add(line('warning', 'FBP: link lost'));
+      await withLogs.syncNow();
+      expect(box.pending, 1);
+      expect(withLogs.status.value.error, isNull); // logs never fail a sync
+
+      // An error line sends soon, without waiting for a pass.
+      server.failLogs = false;
+      box.add(line('error', 'Flutter error: boom'));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(box.pending, 0);
+      expect([for (final e in server.logBatches.last['entries'] as List) e['message']], ['FBP: link lost', 'Flutter error: boom']);
+    });
 
     test('uploads every settled piece once; late backlog re-sends only the pieces around it', () async {
       // 25 minutes of talk with pauses, then more after a long silence.

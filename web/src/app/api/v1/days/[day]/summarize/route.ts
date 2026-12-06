@@ -15,6 +15,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ day
     processAfterResponse(auth.device.userId);
     return Response.json({ ok: true }, { status: 202 });
   } catch (e) {
-    return serverError("api/v1/days/[day]/summarize", e);
+    return serverError("api/v1/days/[day]/summarize", e, auth.device.userId);
   }
 }

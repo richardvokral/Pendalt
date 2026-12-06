@@ -108,8 +108,24 @@ export function s3AudioStore(config: StorageConfig, fetchFn: typeof fetch = fetc
     retries: 2,
   });
   const url = (key: string) => `${config.endpoint}/${encodeURIComponent(config.bucket)}/${key.split("/").map(encodeURIComponent).join("/")}`;
-  const call = async (what: string, key: string, init: RequestInit, ok: (s: number) => boolean = (s) => s >= 200 && s < 300) => {
-    const res = await fetchFn(await aws.sign(url(key), init));
+  const call = async (
+    what: string,
+    key: string,
+    init: { method: string; body?: Uint8Array; headers?: Record<string, string> },
+    ok: (s: number) => boolean = (s) => s >= 200 && s < 300,
+  ) => {
+    // Sign the headers only (S3 payloads go UNSIGNED-PAYLOAD), then send the
+    // bytes ourselves. Never pass the signed Request to fetch: Next.js rebuilds
+    // a Request from its body stream, which goes out as Transfer-Encoding:
+    // chunked, and Neon Object Storage answers 501 NotImplemented. A byte body
+    // goes out with a Content-Length.
+    const signed = await aws.sign(url(key), { method: init.method, headers: init.headers });
+    const res = await fetchFn(signed.url, {
+      method: init.method,
+      headers: signed.headers,
+      body: init.body as BodyInit | undefined,
+      cache: "no-store",
+    });
     if (!ok(res.status)) {
       const body = (await res.text().catch(() => "")).slice(0, 300);
       throw new Error(`Object storage ${what} ${key}: HTTP ${res.status} ${body}`);
@@ -119,7 +135,7 @@ export function s3AudioStore(config: StorageConfig, fetchFn: typeof fetch = fetc
   return {
     kind: "s3",
     async put(key, bytes, contentType) {
-      await call("upload", key, { method: "PUT", body: bytes as BodyInit, headers: { "content-type": contentType } });
+      await call("upload", key, { method: "PUT", body: bytes, headers: { "content-type": contentType } });
     },
     async get(key) {
       const res = await call("download", key, { method: "GET" });

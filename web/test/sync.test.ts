@@ -5,6 +5,7 @@ import { s3AudioStore, testAudioStore } from "@/lib/audio-store";
 import { BadChunk, ingestChunk } from "@/lib/chunks";
 import { getDay, listDays } from "@/lib/days";
 import { setKey } from "@/lib/keys";
+import { listLogs } from "@/lib/logs";
 import { claimLease, groupChunks, MAX_ATTEMPTS, processUser, requestDaySummary, splitTitle, type ChunkRow } from "@/lib/processing";
 import { ensureOwner } from "@/lib/users";
 import { json, migratedDb, mockFetch, SECRET } from "./helpers";
@@ -210,6 +211,10 @@ describe("processing", () => {
     const r1 = await processUser(db, SECRET, user.id, { deps: { fetch: down.fetch, sleep: async () => {} }, now: () => NOW });
     expect(r1.failed).toBe(1);
     expect(r1.errors[0]).toMatch(/overloaded/);
+    // The failure is in the logs table too, with the chunk it was about.
+    const [entry] = await listLogs(db, user.id, { source: "server", minLevel: "error" });
+    expect(entry.message).toMatch(/^processing: transcribing chunk 2026-12-04 10:00 failed: .*overloaded/);
+    expect(entry.context).toMatchObject({ attempt: 1, chunkId: expect.any(String) });
     expect((await getDay(db, user.id, "2026-12-04", NOW))!.status).toBe("transcribing");
 
     const api = openai();
@@ -230,27 +235,36 @@ describe("processing", () => {
 });
 
 describe("object storage", () => {
-  it("signs path-style S3 requests and checks the round trip", async () => {
+  it("signs path-style S3 requests, sends bytes (not a stream) and checks the round trip", async () => {
     const objects = new Map<string, Uint8Array>();
-    const m = mockFetch(async ({ url, method, headers }) => {
+    const inputs: unknown[] = [];
+    const m = mockFetch(async ({ url, method, headers, body }) => {
       expect(headers.get("authorization")).toMatch(/^AWS4-HMAC-SHA256 Credential=nak_live_test\/\d{8}\/eu-central-1\/s3\/aws4_request/);
+      expect(headers.get("x-amz-content-sha256")).toBe("UNSIGNED-PAYLOAD");
       const key = new URL(url).pathname;
-      if (method === "PUT") return new Response(null, { status: 200 });
+      if (method === "PUT") {
+        // A byte body goes out with Content-Length; a stream would go out chunked (Neon: 501).
+        expect(body).toBeInstanceOf(Uint8Array);
+        objects.set(key, body as Uint8Array);
+        return new Response(null, { status: 200 });
+      }
       if (method === "GET") return objects.has(key) ? new Response(Buffer.from(objects.get(key)!)) : new Response("NoSuchKey", { status: 404 });
       if (method === "DELETE") return new Response(null, { status: 204 });
       return new Response(null, { status: 405 });
     });
-    // mockFetch sees signed Requests: capture PUT bodies here.
-    const wrapped = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (input instanceof Request && input.method === "PUT") objects.set(new URL(input.url).pathname, new Uint8Array(await input.clone().arrayBuffer()));
+    const recording = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      inputs.push(input);
       return m.fetch(input, init);
     }) as typeof fetch;
     const store = s3AudioStore(
       { endpoint: "https://br-test.storage.c-2.eu-central-1.aws.neon.tech", region: "eu-central-1", bucket: "pendalt-audio", accessKeyId: "nak_live_test", secretAccessKey: "nsk_live_secret" },
-      wrapped,
+      recording,
     );
     await testAudioStore(store);
     expect(m.calls.map((c) => c.method)).toEqual(["PUT", "GET", "DELETE"]);
     expect(m.calls[0].url).toMatch(/^https:\/\/br-test\.storage\.c-2\.eu-central-1\.aws\.neon\.tech\/pendalt-audio\/pendalt-check\/[0-9a-f-]+\.txt$/);
+    expect(m.calls[0].headers.get("content-type")).toBe("text/plain");
+    // Never a Request object: Next.js would rebuild it from its body stream.
+    expect(inputs.every((i) => typeof i === "string")).toBe(true);
   });
 });

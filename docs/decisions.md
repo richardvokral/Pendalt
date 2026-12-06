@@ -319,6 +319,40 @@ conversation summaries as the web. Processing is online only.
 - **`INTERNET` permission** added to the main manifest (debug builds had it
   implicitly; release builds would have failed every request).
 
+## M2: first phone sync run, logs in the database (2026-12-06)
+
+The first sync on the phone failed every upload with Neon Object Storage's
+`501 NotImplemented` ("a header you provided implies functionality that is
+not implemented"), and entering the connection code showed a red error screen.
+
+- **S3 uploads go out with a Content-Length.** `s3AudioStore` passed the
+  aws4fetch-signed `Request` to `fetch`. On Vercel, Next.js's patched fetch
+  rebuilds a `Request` from its body *stream*, which undici sends as
+  `Transfer-Encoding: chunked`, and Neon refuses that. Now only the headers are
+  signed (S3 payloads are `UNSIGNED-PAYLOAD` anyway) and the bytes are passed
+  to `fetch(url, {method, headers, body: Uint8Array, cache: "no-store"})`; the
+  test asserts a byte body and a plain URL. (The Storage page's small test
+  object apparently got through; chunk uploads did not.)
+- **The connection-code dialog owns its text field.** `showDialog` returns
+  before the route's exit animation ends, and the field still used the
+  controller the caller had just disposed (`'_dependents.isEmpty': is not
+  true`). The dialog is now a widget that disposes its own controller; a widget
+  test reproduces the old failure.
+- **Logs go to the database** so problems can be read in one place (web admin
+  → **Logs**, or SQL on `logs`), without asking for phone logs:
+  - Server: failed device requests, processing failures (transcription,
+    conversation and day summaries, with the chunk/conversation and attempt),
+    processing run reports, failed admin actions, and replaced audio that could
+    not be deleted. Still on the console (Vercel's logs) too.
+  - Phone: info, warning and error lines (debug stays in the phone's log file)
+    wait in `sync/log-outbox.json` (at most 2000; past that the oldest go and the
+    next send says how many) and go to `POST /api/v1/logs` after every sync pass
+    and 30 s after an error line, with the build and OS. Sending logs never fails
+    a sync, and the outbox never logs through the logger (its lines would come
+    back to it).
+  - Entries are kept 30 days; one table with `source` = server | app, `level`,
+    `at`, `message`, `context` (stack, ids, app build) and the device.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -337,6 +371,12 @@ conversation summaries as the web. Processing is online only.
   0 invalid Opus packets. ACK frees pages, and the whole backlog (June to
   December) downloaded intact. See "Observed on the real device" in
   ble-protocol.md.
+- ✅ In-container (M2 first phone run, 2026-12-06): `flutter test` green
+  (151 tests), adding the log outbox (levels, cap, batches, restart, lines
+  logged during a send), log sending in sync passes, and the connection-code
+  dialog (fails on the old code with `_dependents.isEmpty`). Web: 46 tests
+  (S3 byte body, logs table, app log batches, retention, processing failures
+  logged), lint, types, build.
 - ✅ In-container (M2 sync): `flutter test` green (145 tests), adding the
   chunker (hour-by-hour = whole day, live/backlog duplicates, no overlaps,
   late audio changes only nearby pieces), day catalog, ledger, connection code,

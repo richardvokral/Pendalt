@@ -121,6 +121,20 @@ class PendaltApi {
     }
   }
 
+  /// Sends log lines (`{at, level, message}`) to the server's logs table;
+  /// [app] (build, OS) goes with each. Returns how many it stored.
+  Future<int> sendLogs(List<Map<String, Object?>> entries, {Map<String, Object?> app = const {}}) async {
+    final j = await _json(
+      () => _client.post(
+        _url('/api/v1/logs'),
+        headers: {..._auth, 'Content-Type': 'application/json'},
+        body: jsonEncode({if (app.isNotEmpty) 'app': app, 'entries': entries}),
+      ),
+      const Duration(seconds: 60),
+    );
+    return (j['stored'] as num?)?.toInt() ?? 0;
+  }
+
   /// Asks for the day's summary now instead of after midnight.
   Future<void> summarizeDay(String day) async {
     await _json(() => _client.post(_url('/api/v1/days/$day/summarize'), headers: _auth), const Duration(seconds: 60));

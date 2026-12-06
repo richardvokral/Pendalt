@@ -27,34 +27,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _enterCode() async {
     final clip = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
     if (!mounted) return;
-    final field = TextEditingController(text: ServerLink.parse(clip) != null ? clip.trim() : '');
     final code = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Connection code'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text('In the web admin: Devices → create a token, then copy the connection code '
-                '(https://…#pdt_…) and paste it here.'),
-            const SizedBox(height: 12),
-            TextField(
-              controller: field,
-              autofocus: true,
-              minLines: 1,
-              maxLines: 3,
-              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'https://…#pdt_…'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, field.text), child: const Text('Save')),
-        ],
-      ),
+      builder: (_) => _ConnectionCodeDialog(initial: ServerLink.parse(clip) != null ? clip.trim() : ''),
     );
-    field.dispose();
     if (code == null) return;
     final link = ServerLink.parse(code);
     if (link == null) {
@@ -162,6 +138,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     if (s.lastSync != null) Text('Last sync ${clock(s.lastSync!.millisecondsSinceEpoch)}', style: text.bodySmall),
                     if (s.pendingWindows > 0) Text('${s.pendingWindows} hours of audio to check or upload', style: text.bodySmall),
                     if (s.error != null) Text(s.error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
+                    if ((_sync.logs?.pending ?? 0) > 0)
+                      Text('${_sync.logs!.pending} log lines to send (web admin → Logs)', style: text.bodySmall),
                     const SizedBox(height: 12),
                     FilledButton.tonalIcon(
                       onPressed: s.running || link == null ? null : _sync.syncNow,
@@ -186,4 +164,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
   }
+}
+
+/// Asks for the connection code. Owns its text controller: the dialog's field
+/// still uses it while the route animates out, after showDialog has returned.
+class _ConnectionCodeDialog extends StatefulWidget {
+  final String initial;
+  const _ConnectionCodeDialog({required this.initial});
+
+  @override
+  State<_ConnectionCodeDialog> createState() => _ConnectionCodeDialogState();
+}
+
+class _ConnectionCodeDialogState extends State<_ConnectionCodeDialog> {
+  late final TextEditingController _field = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _field.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+        title: const Text('Connection code'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('In the web admin: Devices → create a token, then copy the connection code '
+                '(https://…#pdt_…) and paste it here.'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _field,
+              autofocus: true,
+              minLines: 1,
+              maxLines: 3,
+              decoration: const InputDecoration(border: OutlineInputBorder(), hintText: 'https://…#pdt_…'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, _field.text), child: const Text('Save')),
+        ],
+      );
 }

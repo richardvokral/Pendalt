@@ -152,7 +152,10 @@ prefilled if it is on the clipboard) → **Save**. Expect `Connected as "<name>"
 7. **Offline:** flight mode → Sync now → `Sync failed; retrying later` with the
    error under it. Back online → the next sync catches up.
 
-If something is off: ⋮ → **Share log** from the Pendant tab (lines starting
+If something is off: the phone's info, warning and error lines reach the web
+admin → **Logs** with the next sync (or 30 s after an error), next to the
+server's own errors, so they can be read there without sharing anything.
+Otherwise ⋮ → **Share log** from the Pendant tab (lines starting
 `SyncService:` and `PendantLink:`), plus a screenshot of the Days screen and of
 the same day in the web admin.
 
@@ -173,6 +176,7 @@ App-private storage (`/data/data/com.pendalt.pendant_lifelog/app_flutter/`):
 | `exports/<day>-<window>.ogg` | Playable exports (safe to delete; re-export any time) |
 | `logs/capture-<yyyy-MM-dd>.log` | App log, kept 7 days |
 | `settings.json` | Auto-offload switch, remembered pendant, server address + device token |
+| `sync/log-outbox.json` | Log lines waiting to go to the server (web admin → Logs) |
 | `sync/catalog.json` | Which days and hours have audio (rebuilt from the index files if deleted) |
 | `sync/state.json` | What has been uploaded (deleting it only means re-sending; the server skips what it has) |
 | `cloud/` | The server's days and summaries, cached for offline viewing |

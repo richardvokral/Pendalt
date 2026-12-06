@@ -12,6 +12,6 @@ export async function GET(request: Request) {
     processAfterResponse(auth.device.userId);
     return Response.json(result);
   } catch (e) {
-    return serverError("api/v1/days", e);
+    return serverError("api/v1/days", e, auth.device.userId);
   }
 }

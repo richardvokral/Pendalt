@@ -15,6 +15,13 @@
       "when": 1796511635396,
       "tag": "0001_phone_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796549401080,
+      "tag": "0002_logs",
+      "breakpoints": true
     }
   ]
 }

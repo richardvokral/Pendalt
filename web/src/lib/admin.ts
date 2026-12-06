@@ -1,8 +1,11 @@
 import "server-only";
 
+import { after } from "next/server";
+
 import { getDb } from "@/db";
 import type { Db } from "@/db/types";
 import { appSecret } from "./env";
+import { logServer } from "./logs";
 import { requireSession } from "./session";
 import { userForSession, type AppUser } from "./users";
 
@@ -28,9 +31,9 @@ export async function adminContext(): Promise<AdminContext> {
   return { db, user, secret: appSecret() };
 }
 
-/** Error text for an action result, logged with context on the server. */
+/** Error text for an action result; the error goes to the logs table (the owner's) after the response. */
 export function failure(what: string, e: unknown): { error: string } {
-  console.error(`admin: ${what} failed:`, e);
+  after(() => logServer(getDb(), null, "error", `admin: ${what} failed`, e));
   const msg = e instanceof Error ? e.message : String(e);
   return { error: `${what} failed: ${msg}` };
 }

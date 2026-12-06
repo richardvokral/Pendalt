@@ -9,10 +9,12 @@ import 'package:path/path.dart' as p;
 
 import '../api/pendalt_api.dart';
 import '../ble/ble_logging.dart';
+import '../build_info.dart';
 import '../recording/capture_settings.dart';
 import 'chunker.dart';
 import 'cloud_models.dart';
 import 'day_catalog.dart';
+import 'log_outbox.dart';
 import 'sync_ledger.dart';
 import 'window_prep.dart';
 
@@ -73,6 +75,13 @@ class SyncService {
   final Duration passBudget;
   final http.Client? _httpClient;
 
+  /// The app's log lines for the server (sent after every pass, and soon
+  /// after an error line).
+  final LogOutbox? logs;
+
+  /// How long after an error line its log goes up (if no pass sends it first).
+  final Duration errorLogDelay;
+
   final ValueNotifier<SyncStatus> status = ValueNotifier(const SyncStatus(message: 'Starting'));
 
   /// Goes up whenever the days data changed (local or from the server).
@@ -84,6 +93,7 @@ class SyncService {
   final Map<String, CloudDay> _days = {};
   Timer? _timer;
   Timer? _soon;
+  Timer? _logSoon;
   Future<void>? _current;
   bool _again = false;
   bool _stopped = false;
@@ -96,7 +106,11 @@ class SyncService {
     this.interval = const Duration(minutes: 5),
     this.passBudget = const Duration(minutes: 4),
     http.Client? httpClient,
-  }) : _httpClient = httpClient; // ignore: prefer_initializing_formals
+    this.logs,
+    this.errorLogDelay = const Duration(seconds: 30),
+  }) : _httpClient = httpClient { // ignore: prefer_initializing_formals
+    logs?.onError = _sendLogsSoon;
+  }
 
   Directory get _cloudDir => Directory(p.join(baseDir.path, 'cloud'));
   File get _listFile => File(p.join(_cloudDir.path, 'days.json'));
@@ -123,6 +137,7 @@ class SyncService {
     _stopped = true;
     _timer?.cancel();
     _soon?.cancel();
+    _logSoon?.cancel();
   }
 
   /// Runs a pass now (or right after the one running). Never throws: errors
@@ -302,9 +317,45 @@ class SyncService {
       Logger.error('SyncService: sync pass failed: $e\n$st');
       status.value = status.value.copyWith(running: false, message: 'Sync failed; retrying later', error: '$e');
     } finally {
+      if (api != null) await _sendLogs(api);
       api?.close();
     }
     return next;
+  }
+
+  /// About this app, sent with its log lines.
+  static final Map<String, Object?> _appInfo = {
+    'build': pendaltBuild,
+    'mode': kReleaseMode ? 'release' : kProfileMode ? 'profile' : 'debug',
+    'os': '${Platform.operatingSystem} ${Platform.operatingSystemVersion}',
+  };
+
+  /// Sends the waiting log lines. Never throws; a failure only waits for the
+  /// next pass (logged at debug level, which stays on the phone).
+  Future<void> _sendLogs(PendaltApi api) async {
+    final box = logs;
+    if (box == null || (box.pending == 0 && box.dropped == 0)) return;
+    try {
+      await box.send(api, app: _appInfo);
+    } on ApiException catch (e) {
+      Logger.debug('SyncService: sending ${box.pending} log lines failed: $e');
+    } catch (e, st) {
+      Logger.debug('SyncService: sending log lines failed: $e\n$st');
+    }
+  }
+
+  void _sendLogsSoon() {
+    if (_stopped || _logSoon != null || settings.server == null) return;
+    _logSoon = Timer(errorLogDelay, () async {
+      _logSoon = null;
+      final api = _api();
+      if (api == null) return;
+      try {
+        await _sendLogs(api);
+      } finally {
+        api.close();
+      }
+    });
   }
 
   /// Windows whose audio changed since they were last finished, newest first.
@@ -400,6 +451,7 @@ class SyncService {
 
   void dispose() {
     stop();
+    logs?.onError = null;
     status.dispose();
     revision.dispose();
   }

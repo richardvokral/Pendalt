@@ -17,6 +17,7 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           <Link href="/admin/playground">Playground</Link>
           <Link href="/admin/devices">Devices</Link>
           <Link href="/admin/storage">Storage</Link>
+          <Link href="/admin/logs">Logs</Link>
         </nav>
         <form action={logout}>
           <button type="submit" className="secondary">

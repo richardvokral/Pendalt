@@ -13,6 +13,6 @@ export async function GET(request: Request, { params }: { params: Promise<{ day:
     if (!detail) return Response.json({ error: "no audio for that day" }, { status: 404 });
     return Response.json(detail);
   } catch (e) {
-    return serverError("api/v1/days/[day]", e);
+    return serverError("api/v1/days/[day]", e, auth.device.userId);
   }
 }

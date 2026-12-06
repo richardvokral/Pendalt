@@ -9,6 +9,7 @@ import type { Deps } from "@/providers/types";
 import { audioStoreOf } from "./audio-store";
 import { markDaysDirty } from "./chunks";
 import { requireKey } from "./keys";
+import { logServer } from "./logs";
 import { transcribeAndStore } from "./pipeline";
 import { getSettings, type Settings } from "./settings";
 import { clock, dayKey } from "./time";
@@ -127,7 +128,10 @@ async function transcribeChunk(ctx: Ctx, c: typeof chunks.$inferSelect): Promise
     report.transcribed++;
   } catch (e) {
     const msg = message(e);
-    console.error(`processing: transcribing chunk ${c.id} failed:`, e);
+    await logServer(db, userId, "error", `processing: transcribing chunk ${c.day} ${clock(c.startMs, settings.days.timezone)} failed`, e, {
+      chunkId: c.id,
+      attempt: c.attempts + 1,
+    });
     await db
       .update(chunks)
       .set({ status: "failed", attempts: sql`${chunks.attempts} + 1`, error: msg, updatedAt: new Date(now()) })
@@ -339,7 +343,9 @@ async function summarizeConversation(ctx: Ctx, c: typeof conversations.$inferSel
     report.conversations++;
   } catch (e) {
     const msg = message(e);
-    console.error(`processing: summarizing conversation ${c.id} failed:`, e);
+    await logServer(db, userId, "error", `processing: summarizing conversation ${c.day} ${clock(c.startMs, tz)} failed`, e, {
+      conversationId: c.id,
+    });
     await db
       .update(conversations)
       .set({ attempts: sql`${conversations.attempts} + 1`, error: msg, updatedAt: new Date(now()) })
@@ -453,7 +459,7 @@ async function summarizeDay(ctx: Ctx, d: typeof days.$inferSelect, convs: (typeo
     report.days++;
   } catch (e) {
     const msg = message(e);
-    console.error(`processing: summarizing day ${d.day} failed:`, e);
+    await logServer(db, userId, "error", `processing: summarizing day ${d.day} failed`, e);
     await db
       .update(days)
       .set({ attempts: sql`${days.attempts} + 1`, error: msg, updatedAt: new Date(now()) })

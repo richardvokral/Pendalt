@@ -29,6 +29,35 @@ final pkg.Logger _log = pkg.Logger(
   output: pkg.MultiOutput([pkg.ConsoleOutput(), CaptureLog.instance]),
 );
 
+/// One log entry as listeners get it (the server log outbox).
+class LogRecord {
+  final DateTime time;
+
+  /// 'debug' | 'info' | 'warning' | 'error'.
+  final String level;
+
+  /// The message, plus the error and the start of the stack trace if any.
+  final String message;
+
+  const LogRecord(this.time, this.level, this.message);
+
+  static String levelName(pkg.Level level) {
+    if (level.index >= pkg.Level.error.index) return 'error';
+    if (level.index >= pkg.Level.warning.index) return 'warning';
+    if (level.index >= pkg.Level.info.index) return 'info';
+    return 'debug';
+  }
+
+  factory LogRecord.of(pkg.LogEvent e) {
+    final text = StringBuffer('${e.message}');
+    if (e.error != null) text.write('  ERROR: ${e.error}');
+    if (e.stackTrace != null) {
+      text.write('\n${e.stackTrace.toString().split('\n').take(20).join('\n')}');
+    }
+    return LogRecord(e.time, levelName(e.level), text.toString());
+  }
+}
+
 /// Keeps the capture-path log readable on the phone without adb: the most
 /// recent lines in memory (debug screen → Recent log) and, once
 /// [attachFile] is called, one file per day (debug screen → Share log).
@@ -49,11 +78,17 @@ class CaptureLog extends pkg.LogOutput {
   static const Duration keepFor = Duration(days: 7);
 
   final ListQueue<String> _recent = ListQueue<String>();
+  final List<void Function(LogRecord)> _listeners = [];
   Directory? _dir;
   RandomAccessFile? _file;
   String? _fileDay;
   int _fileBytes = 0;
   bool _capNoted = false;
+
+  /// [listener] gets every entry from now on (all levels). It must not log
+  /// through [Logger] itself.
+  void addListener(void Function(LogRecord) listener) => _listeners.add(listener);
+  void removeListener(void Function(LogRecord) listener) => _listeners.remove(listener);
 
   /// The newest [recentCapacity] lines, oldest first.
   List<String> recentLines() => List<String>.of(_recent);
@@ -89,6 +124,17 @@ class CaptureLog extends pkg.LogOutput {
       _recent.addLast(line);
       if (_recent.length > recentCapacity) _recent.removeFirst();
       if (_dir != null) _writeLine(line, important: important);
+    }
+    if (_listeners.isNotEmpty) {
+      final record = LogRecord.of(event.origin);
+      for (final listener in List.of(_listeners)) {
+        try {
+          listener(record);
+        } catch (e) {
+          // Not through the logger: that would call the listener again.
+          debugPrint('CaptureLog: a log listener failed: $e');
+        }
+      }
     }
   }
 
@@ -165,6 +211,7 @@ class CaptureLog extends pkg.LogOutput {
     _closeFile();
     _dir = null;
     _recent.clear();
+    _listeners.clear();
   }
 }
 

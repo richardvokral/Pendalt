@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import 'recording/capture_settings.dart';
 import 'recording/pendant_link.dart';
 import 'recording/recording_controller.dart';
+import 'sync/log_outbox.dart';
 import 'sync/sync_service.dart';
 
 /// What the whole app shares: one recording controller (it keeps recording
@@ -18,7 +19,8 @@ class AppServices {
 
   AppServices._(this.docs, this.settings, this.controller, this.pendant, this.sync);
 
-  static Future<AppServices> create() async {
+  /// [logs]: the app's log lines on their way to the server (see main).
+  static Future<AppServices> create({LogOutbox? logs}) async {
     final docs = await getApplicationDocumentsDirectory();
     final settings = await CaptureSettings.load(docs);
     final controller = RecordingController();
@@ -34,6 +36,7 @@ class AppServices {
         // A backlog download is running: its audio lands in the hours the
         // uploader would cut, so uploads wait for it.
         offloadRunning: () => controller.backlog.value != null,
+        logs: logs,
       ),
     );
   }

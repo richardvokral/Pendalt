@@ -88,6 +88,12 @@ pieces around it.
 | `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, updatedAt, …}]}`, newest first |
 | `GET /api/v1/days/<yyyy-mm-dd>` | The day summary, conversations (summary + transcript pieces) and progress |
 | `POST /api/v1/days/<yyyy-mm-dd>/summarize` | Summarize the day now instead of after midnight → 202 |
+| `POST /api/v1/logs` | The phone's log lines: `{app?: {build, …}, entries: [{at, level, message, context?}]}` (≤ 500, info/warning/error/debug) → `{stored}` |
+
+**Logs page**: problems and events from the server (failed requests and
+processing, with stack and ids) and from the phone (its info, warning and error
+lines, sent with every sync), newest first, filterable by source and level.
+Kept 30 days. The same rows are in the `logs` table for SQL.
 
 **Processing** runs after these requests return (Vercel `after()`, up to 300 s,
 one run per user at a time); what doesn't finish continues on the next
@@ -157,7 +163,7 @@ The tests make no network calls and need no keys or database. CI
 src/
 ├── app/
 │   ├── login/            # password form (server action)
-│   ├── admin/            # Overview, API keys, Models, Days, Storage, Playground, Devices
+│   ├── admin/            # Overview, API keys, Models, Days, Storage, Playground, Devices, Logs
 │   └── api/v1/           # device API: ping, chunks, days, days/[day], days/[day]/summarize
 ├── db/                   # Drizzle schema, Neon client, bundled migrations + migrator
 ├── lib/                  # env, crypto, session, users, keys, settings, devices, records, pipeline,

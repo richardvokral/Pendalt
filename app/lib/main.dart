@@ -9,6 +9,7 @@ import 'app_services.dart';
 import 'ble/ble_logging.dart';
 import 'build_info.dart';
 import 'recording/foreground_service.dart';
+import 'sync/log_outbox.dart';
 import 'ui/home_shell.dart';
 
 Future<void> main() async {
@@ -20,6 +21,16 @@ Future<void> main() async {
     CaptureLog.instance.attachFile(Directory(p.join(docs.path, 'logs')));
   } catch (e, st) {
     Logger.error('main: could not open the log file, logging to logcat only: $e\n$st');
+  }
+
+  // Info, warning and error lines also go to the server (web admin → Logs)
+  // with every sync.
+  LogOutbox? logs;
+  try {
+    logs = await LogOutbox.load(await getApplicationDocumentsDirectory());
+    logs.attach();
+  } catch (e, st) {
+    Logger.error('main: could not start the server log outbox: $e\n$st');
   }
 
   // Nothing fails silently: framework and uncaught async errors go to the log.
@@ -37,7 +48,7 @@ Future<void> main() async {
       '${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
 
   ForegroundServiceController.init();
-  final services = await AppServices.create();
+  final services = await AppServices.create(logs: logs);
   runApp(PendantLifelogApp(services: services));
 }
 

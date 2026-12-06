@@ -6,6 +6,7 @@ import { getDb } from "@/db";
 import type { Db } from "@/db/types";
 import { authenticateDevice } from "./devices";
 import { appSecret } from "./env";
+import { logServer } from "./logs";
 import { processUser } from "./processing";
 
 export type Device = { userId: string; tokenId: string; name: string };
@@ -30,15 +31,16 @@ export function processAfterResponse(userId: string): void {
     try {
       const report = await processUser(getDb(), appSecret(), userId, { budgetMs: 240_000 });
       if (!report.busy && (report.transcribed || report.conversations || report.days || report.errors.length)) {
-        console.log("processing:", JSON.stringify(report));
+        await logServer(getDb(), userId, report.errors.length ? "warning" : "info", "processing run", undefined, { report });
       }
     } catch (e) {
-      console.error("processing run failed:", e);
+      await logServer(getDb(), userId, "error", "processing run failed", e);
     }
   });
 }
 
-export function serverError(where: string, e: unknown): Response {
-  console.error(`${where} failed:`, e);
+/** A 500 for a device request; the error goes to the logs table after the response. */
+export function serverError(where: string, e: unknown, userId: string | null = null): Response {
+  after(() => logServer(getDb(), userId, "error", `${where} failed`, e));
   return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
 }

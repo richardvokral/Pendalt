@@ -46,5 +46,16 @@ export const migrations: BundledMigration[] = [
       "\nCREATE INDEX \"chunks_user_status\" ON \"chunks\" USING btree (\"user_id\",\"status\");",
       "\nCREATE INDEX \"conversations_user_day\" ON \"conversations\" USING btree (\"user_id\",\"day\");"
     ]
+  },
+  {
+    "tag": "0002_logs",
+    "folderMillis": 1796549401080,
+    "hash": "cdb2960deae86141732e0b619c0fb1bf147f4ab1e81f68a63bb67b5b951be4df",
+    "statements": [
+      "CREATE TABLE \"logs\" (\n\t\"id\" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,\n\t\"user_id\" uuid NOT NULL,\n\t\"source\" text NOT NULL,\n\t\"device_id\" uuid,\n\t\"level\" text NOT NULL,\n\t\"at\" timestamp with time zone NOT NULL,\n\t\"message\" text NOT NULL,\n\t\"context\" jsonb,\n\t\"created_at\" timestamp with time zone DEFAULT now() NOT NULL\n);\n",
+      "\nALTER TABLE \"logs\" ADD CONSTRAINT \"logs_user_id_users_id_fk\" FOREIGN KEY (\"user_id\") REFERENCES \"public\".\"users\"(\"id\") ON DELETE cascade ON UPDATE no action;",
+      "\nALTER TABLE \"logs\" ADD CONSTRAINT \"logs_device_id_device_tokens_id_fk\" FOREIGN KEY (\"device_id\") REFERENCES \"public\".\"device_tokens\"(\"id\") ON DELETE set null ON UPDATE no action;",
+      "\nCREATE INDEX \"logs_user_at_idx\" ON \"logs\" USING btree (\"user_id\",\"at\");"
+    ]
   }
 ];

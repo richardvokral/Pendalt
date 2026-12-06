@@ -30,6 +30,6 @@ export async function POST(request: Request) {
     return Response.json(result, { status: result.status === "new" ? 201 : 200 });
   } catch (e) {
     if (e instanceof BadChunk) return Response.json({ error: e.message }, { status: 400 });
-    return serverError("api/v1/chunks", e);
+    return serverError("api/v1/chunks", e, device.userId);
   }
 }

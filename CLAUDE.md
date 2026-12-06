@@ -20,8 +20,11 @@ app's sync with it are built; they wait on the on-phone check (section 5).
   stays append-only and lossless. Pieces are cut locally (see decisions.md
   "M2: phone sync"); the server replaces chunks whose times overlap a new one.
 - **web/:** admin (migrations, API keys, models, days, storage, playground,
-  devices), device API (`/api/v1/chunks`, `/days`, `/days/<day>`,
-  `/days/<day>/summarize`, `/ping`), background processing after responses.
+  devices, logs), device API (`/api/v1/chunks`, `/days`, `/days/<day>`,
+  `/days/<day>/summarize`, `/logs`, `/ping`), background processing after responses.
+- **Logs:** server errors and the phone's info/warning/error lines land in the
+  `logs` table (admin → Logs). Read them there (or SQL) before asking the user
+  for a phone log.
   Keep env vars to the three in `web/README.md`; API and storage keys live
   encrypted in the database, not in env vars.
 - **One user now, never block more:** every table has `user_id`, and all queries
