@@ -81,8 +81,10 @@ its name typed in, not a deploy. To add a **new provider**, write one file in
 **What the phone does** (`app/lib/sync/`): it cuts its recordings into pieces of
 up to ~10 minutes at pauses, drops live audio that the pendant's backlog
 repeats, and uploads each piece once it is a few minutes old (newest day
-first, every 5 minutes while the app runs). Late backlog re-sends only the
-pieces around it.
+first; it checks every 5 minutes while the app runs). Late backlog re-sends
+only the pieces around it. It calls the server only with a reason: audio to
+upload, the buttons, or the time the server gave as `nextCheckAt`. With
+nothing new, the database (billed while awake) stays asleep.
 
 **Device API** (all `Authorization: Bearer pdt_…`):
 
@@ -90,7 +92,7 @@ pieces around it.
 |---|---|
 | `GET /api/v1/ping` | Checks the token → `{ok, device}` |
 | `POST /api/v1/chunks?startMs&endMs&frames&audioMs` | Body: Ogg Opus (`audio/ogg`, ≤ 4 MB). → 201 `{id, status: "new", day, replaced}`, or 200 `exists` for audio the server already has. A chunk replaces every chunk whose times overlap it. |
-| `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, chunks: {total, transcribed, pending, failed}, updatedAt, …}]}`, newest first |
+| `GET /api/v1/days` | `{timezone, days: [{day, title, status, audioMs, conversationCount, chunks: {total, transcribed, pending, failed}, updatedAt, …}], nextCheckAt}`, newest first. `nextCheckAt` (epoch ms or null): when the server next has work. At or before now, it is working (a run starts after this response); later, no call is needed before then without new audio; null, none until there is new audio |
 | `GET /api/v1/days/<yyyy-mm-dd>` | The day summary, conversations (summary + transcript pieces) and progress |
 | `POST /api/v1/days/<yyyy-mm-dd>/summarize` | Summarize the day now instead of after midnight → 202 |
 | `POST /api/v1/logs` | The phone's log lines: `{app?: {build, …}, entries: [{at, level, message, context?}]}` (≤ 500, info/warning/error/debug) → `{stored}` |
@@ -101,8 +103,11 @@ lines, sent with every sync), newest first, filterable by source and level.
 Kept 30 days. The same rows are in the `logs` table for SQL.
 
 **Processing** runs after these requests return (Vercel `after()`, up to 300 s,
-one run per user at a time); what doesn't finish continues on the next
-request, and the app's sync every 5 minutes keeps it going. Order: transcribe
+one run per user at a time), when there is something to do: after new audio,
+or a day-list request while work is due. What doesn't finish continues on the
+next such request: the app comes back 2 minutes later while the server says
+it is working, and at `nextCheckAt` for work that waits (a conversation
+closing, a retry, midnight). Order: transcribe
 new chunks in time order (each with the end of the previous transcript as
 context) → group the day into conversations (a pause of 10+ minutes starts a
 new one) → summarize conversations that ended → summarize the day after
@@ -127,9 +132,10 @@ database stays there and is still read from there.
   phone's pieces are ~1.4 MB at most, so they never hit it.
 - **Duration**: playground transcription runs inside the request (`maxDuration`
   300 s). Phone audio is processed in the background in pieces.
-- **No cron**: processing moves when the phone syncs (or someone opens Days and
-  clicks *Process now*). A day's summary is written at the first sync after
-  midnight.
+- **No cron**: processing moves when the phone calls (or someone opens Days and
+  clicks *Process now*). The phone calls at the times the server gives, so a
+  day's summary is written soon after midnight, without a call every few
+  minutes.
 - **One user**: login is the single `ADMIN_PASSWORD`. Every table has a `user_id`
   and the session stores who is logged in, so adding more users later needs a
   login with a user name or email and a password hash (the `users` table already has

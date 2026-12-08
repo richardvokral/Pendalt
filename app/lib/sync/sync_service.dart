@@ -78,6 +78,15 @@ class DayRow {
 /// summaries changed. Runs every [interval], on [syncNow], and again soon
 /// after a pass that stopped early with work left.
 ///
+/// The server (and its database, billed for the time it is awake) is only
+/// called with a reason: new audio to upload, someone asking (the buttons),
+/// or the time the server gave in its last day list ([CloudDayList.nextCheckAt]:
+/// a conversation closing, a retry, a day ending). While it says it is
+/// working, the list is fetched again after [followUp], slower while nothing
+/// changes. With nothing new, passes stay on the phone and the database sleeps.
+/// Log lines go with those calls; error lines also on their own, at most
+/// every [errorLogMinGap].
+///
 /// Uploads wait while the pendant's backlog downloads: that audio lands in
 /// the same hours, and BLE gets the phone's full attention.
 class SyncService {
@@ -95,8 +104,12 @@ class SyncService {
   /// after an error line).
   final LogOutbox? logs;
 
-  /// How long after an error line its log goes up (if no pass sends it first).
+  /// How long after an error line its log goes up (if no pass sends it first)…
   final Duration errorLogDelay;
+
+  /// …but at most this often, so errors that repeat (a pendant out of reach)
+  /// can't keep waking the server.
+  final Duration errorLogMinGap;
 
   /// "Sync now" sends pieces that ended this long ago (passes on the timer
   /// wait for [ChunkerConfig.settleMs]).
@@ -106,6 +119,12 @@ class SyncService {
   /// while the server is still transcribing or summarizing, and for how long.
   final Duration processingPoll;
   final Duration processingPollFor;
+
+  /// While the server is working, how soon its day list is fetched again (to
+  /// show the result and learn its next time; each call also keeps the work
+  /// going). Doubles up to [maxFollowUp] while nothing changes.
+  final Duration followUp;
+  final Duration maxFollowUp;
 
   final ValueNotifier<SyncStatus> status = ValueNotifier(const SyncStatus(message: 'Starting'));
 
@@ -119,8 +138,23 @@ class SyncService {
   Timer? _timer;
   Timer? _soon;
   Timer? _logSoon;
+  DateTime? _lastLogSend;
   bool _manualWanted = false;
   DateTime? _pollUntil;
+
+  /// When the server next needs a call without new audio (null: not until
+  /// there is some, or someone asks).
+  DateTime? _nextAsk;
+  Duration? _followDelay;
+
+  /// The last day list said the server is working now.
+  bool _serverWorking = false;
+
+  /// Fetch the day list on the next pass (days left to fetch, a summary asked for).
+  bool _refreshWanted = false;
+
+  /// This pass sent a request.
+  bool _talked = false;
   Future<void>? _current;
   bool _again = false;
   bool _stopped = false;
@@ -135,9 +169,12 @@ class SyncService {
     http.Client? httpClient,
     this.logs,
     this.errorLogDelay = const Duration(seconds: 30),
+    this.errorLogMinGap = const Duration(minutes: 30),
     this.manualSettle = const Duration(seconds: 15),
     this.processingPoll = const Duration(seconds: 30),
     this.processingPollFor = const Duration(minutes: 10),
+    this.followUp = const Duration(minutes: 2),
+    this.maxFollowUp = const Duration(hours: 1),
   }) : _httpClient = httpClient { // ignore: prefer_initializing_formals
     logs?.onError = _sendLogsSoon;
   }
@@ -153,6 +190,9 @@ class SyncService {
     _catalog = await DayCatalog.load(baseDir);
     _ledger = await SyncLedger.load(baseDir);
     _cloudList = await _readJson(_listFile, CloudDayList.fromJson);
+    _planNextAsk(changed: false);
+    // A list from before the restart that said "working": ask at the first pass.
+    if (_serverWorking) _nextAsk = DateTime.now();
     revision.value++;
   }
 
@@ -215,6 +255,9 @@ class SyncService {
       }
       _ledger = await SyncLedger.load(baseDir);
       _cloudList = null;
+      _nextAsk = null;
+      _followDelay = null;
+      _serverWorking = false;
       _days.clear();
       revision.value++;
     }
@@ -279,6 +322,10 @@ class SyncService {
     } finally {
       api.close();
     }
+    // The server is summarizing now: follow it closely, as after "Sync now".
+    _refreshWanted = true;
+    _pollUntil = DateTime.now().add(processingPollFor);
+    unawaited(syncNow(manual: false));
   }
 
   PendaltApi? _api() {
@@ -296,6 +343,7 @@ class SyncService {
     status.value = status.value.copyWith(running: true, message: 'Reading recordings', clearProgress: true);
     Duration? next;
     PendaltApi? api;
+    _talked = false;
     try {
       if ((await catalog.refresh()).isNotEmpty) revision.value++;
       api = _api();
@@ -347,16 +395,31 @@ class SyncService {
         next = manual ? const Duration(seconds: 15) : const Duration(minutes: 1);
         if (manual) _manualWanted = true;
       }
-      if (uploaded > 0) _pollUntil = DateTime.now().add(processingPollFor);
 
-      status.value = status.value.copyWith(message: 'Fetching days', clearProgress: true);
-      await _refreshCloud(api);
-      final left = _pending().length;
-      final processing = _cloudList?.days.any((d) => d.status == 'transcribing' || d.status == 'summarizing') ?? false;
-      final until = _pollUntil;
-      if (processing && until != null && DateTime.now().isBefore(until) && (next == null || next > processingPoll)) {
-        next = processingPoll;
+      final uploadsCut = next != null; // the pass budget ran out with pieces left
+
+      // The day list only with a reason: the database is billed while awake.
+      if (manual || uploaded > 0 || _refreshWanted || _serverDue(DateTime.now())) {
+        _refreshWanted = false;
+        status.value = status.value.copyWith(message: 'Fetching days', clearProgress: true);
+        _talked = true;
+        final before = _progressOf(_cloudList);
+        if (!await _refreshCloud(api)) {
+          _refreshWanted = true; // more changed days to fetch
+          if (next == null || next > const Duration(seconds: 15)) next = const Duration(seconds: 15);
+        }
+        _planNextAsk(changed: _progressOf(_cloudList) != before);
       }
+      final now = DateTime.now();
+      final processing = _serverWorking;
+      final until = _pollUntil;
+      if (processing && until != null && now.isBefore(until)) _nextAsk = now.add(processingPoll); // someone is watching
+      final ask = _nextAsk;
+      if (ask != null && ask.isAfter(now)) {
+        final wait = ask.difference(now);
+        if (wait < interval && (next == null || next > wait)) next = wait;
+      }
+      final left = _pending().length;
       status.value = SyncStatus(
         message: waitingForDownload
             ? 'Waiting for the pendant\'s download to finish; $left hours to upload'
@@ -364,7 +427,7 @@ class SyncService {
                 ? processing
                     ? 'Uploaded; the server is processing'
                     : 'Up to date'
-                : next != null
+                : uploadsCut
                     ? '$left hours still to upload'
                     : 'Up to date (the latest audio goes up once it is a few minutes old)',
         lastSync: DateTime.now(),
@@ -383,11 +446,58 @@ class SyncService {
       Logger.error('SyncService: sync pass failed: $e\n$st');
       status.value = status.value.copyWith(running: false, message: 'Sync failed; retrying later', error: '$e', clearProgress: true);
     } finally {
-      if (api != null) await _sendLogs(api);
+      // Log lines ride along with calls made anyway (or go when the outbox fills up).
+      if (api != null && (_talked || (logs?.pending ?? 0) >= LogOutbox.capacity ~/ 2)) await _sendLogs(api);
       api?.close();
     }
     return next;
   }
+
+  /// The server said it would have work by now (or it was never asked).
+  bool _serverDue(DateTime now) {
+    if (_cloudList == null) return true;
+    final at = _nextAsk;
+    return at != null && !now.add(const Duration(milliseconds: 50)).isBefore(at); // a timer may fire a hair early
+  }
+
+  /// After a day list: when to call the server next without new audio.
+  /// [changed]: the list shows progress since the one before.
+  void _planNextAsk({required bool changed}) {
+    final list = _cloudList;
+    final now = DateTime.now();
+    if (list == null) {
+      _nextAsk = null;
+      _serverWorking = false;
+      return;
+    }
+    if (!list.tellsWhenToCheck) {
+      // An older server: ask every pass, follow it while days are in progress.
+      _nextAsk = now;
+      _serverWorking = list.days.any((d) => d.status == 'transcribing' || d.status == 'summarizing');
+      return;
+    }
+    final at = list.nextCheckAt == null ? null : DateTime.fromMillisecondsSinceEpoch(list.nextCheckAt!);
+    if (at == null || at.isAfter(now)) {
+      _nextAsk = at;
+      _followDelay = null;
+      _serverWorking = false;
+      return;
+    }
+    // Working now: come back to see it done and to learn its next time.
+    // Slower while nothing changes, so work that is stuck can't keep the
+    // database awake.
+    final d = _followDelay;
+    final delay = d == null || changed ? followUp : (d * 2 > maxFollowUp ? maxFollowUp : d * 2);
+    _followDelay = delay;
+    _nextAsk = now.add(delay);
+    _serverWorking = true;
+  }
+
+  /// What the day list shows of the server's progress.
+  static String _progressOf(CloudDayList? list) => [
+        for (final d in list?.days ?? const <CloudDayItem>[])
+          '${d.day}|${d.updatedAt}|${d.status}|${d.chunksTranscribed}|${d.chunksFailed}',
+      ].join(',');
 
   /// About this app, sent with its log lines.
   static final Map<String, Object?> _appInfo = {
@@ -401,6 +511,7 @@ class SyncService {
   Future<void> _sendLogs(PendaltApi api) async {
     final box = logs;
     if (box == null || (box.pending == 0 && box.dropped == 0)) return;
+    _lastLogSend = DateTime.now();
     try {
       await box.send(api, app: _appInfo);
     } on ApiException catch (e) {
@@ -412,7 +523,13 @@ class SyncService {
 
   void _sendLogsSoon() {
     if (_stopped || _logSoon != null || settings.server == null) return;
-    _logSoon = Timer(errorLogDelay, () async {
+    var wait = errorLogDelay;
+    final last = _lastLogSend;
+    if (last != null) {
+      final gap = last.add(errorLogMinGap).difference(DateTime.now());
+      if (gap > wait) wait = gap;
+    }
+    _logSoon = Timer(wait, () async {
       _logSoon = null;
       final api = _api();
       if (api == null) return;
@@ -458,6 +575,7 @@ class SyncService {
     try {
       for (final (i, c) in prepared.toUpload.indexed) {
         progress(i, prepared.toUpload.length);
+        _talked = true;
         try {
           final r = await api.uploadChunk(
               startMs: c.key.startMs, endMs: c.key.endMs, frames: c.key.frames, audioMs: c.audioMs, ogg: c.ogg);
@@ -478,7 +596,9 @@ class SyncService {
     return sent;
   }
 
-  Future<void> _refreshCloud(PendaltApi api) async {
+  /// Fetches the day list and the days that changed, a few per pass. False:
+  /// more changed days are left for the next pass.
+  Future<bool> _refreshCloud(PendaltApi api) async {
     final j = await api.listDays();
     final list = CloudDayList.fromJson(j);
     _cloudList = list;
@@ -486,10 +606,14 @@ class SyncService {
     revision.value++;
     // Keep the newest changed days on the phone, a few per pass.
     var fetched = 0;
+    var complete = true;
     for (final item in list.days) {
-      if (fetched >= 8) break;
       final cached = await cachedDay(item.day);
       if (cached != null && cached.updatedAt == item.updatedAt && cached.status == item.status) continue;
+      if (fetched >= 8) {
+        complete = false;
+        break;
+      }
       final dj = await api.getDay(item.day);
       fetched++;
       if (dj == null) continue;
@@ -497,6 +621,7 @@ class SyncService {
       await _writeJson(_dayFile(item.day), dj);
     }
     if (fetched > 0) revision.value++;
+    return complete;
   }
 
   static Future<T?> _readJson<T>(File f, T Function(Map<String, dynamic>) parse) async {

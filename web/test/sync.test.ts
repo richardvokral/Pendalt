@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { audioObjects, chunks, leases, transcripts } from "@/db/schema";
+import { audioObjects, chunks, conversations, leases, transcripts } from "@/db/schema";
 import { s3AudioStore, testAudioStore } from "@/lib/audio-store";
 import { BadChunk, ingestChunk } from "@/lib/chunks";
 import { getDay, listDays } from "@/lib/days";
@@ -10,12 +10,14 @@ import {
   claimLease,
   groupChunks,
   MAX_ATTEMPTS,
+  nextWorkAt,
   processUser,
   requestDaySummary,
   retranscribeDay,
   splitTitle,
   type ChunkRow,
 } from "@/lib/processing";
+import { dayEndMs } from "@/lib/time";
 import { ensureOwner } from "@/lib/users";
 import { json, migratedDb, mockFetch, SECRET } from "./helpers";
 
@@ -264,6 +266,84 @@ describe("processing", () => {
     // An expired lease (a run that died) is taken over.
     expect(await claimLease(db, user.id, "process", NOW + 6 * 60_000)).toBe(true);
     await db.delete(leases);
+  });
+});
+
+describe("when the phone should call again", () => {
+  const run = (db: Awaited<ReturnType<typeof setup>>["db"], userId: string, api: ReturnType<typeof openai>, at: number) =>
+    processUser(db, SECRET, userId, { deps: { fetch: api.fetch }, now: () => at });
+
+  it("ends a day at its local midnight, also across daylight saving changes", () => {
+    expect(dayEndMs("2026-12-05", "Europe/Prague")).toBe(Date.UTC(2026, 11, 5, 23, 0));
+    expect(dayEndMs("2026-03-29", "Europe/Prague")).toBe(Date.UTC(2026, 2, 29, 22, 0)); // CET → CEST that night
+    expect(dayEndMs("2026-10-25", "Europe/Prague")).toBe(Date.UTC(2026, 9, 25, 23, 0)); // CEST → CET
+    expect(dayEndMs("2026-12-31", "America/Los_Angeles")).toBe(Date.UTC(2027, 0, 1, 8, 0));
+    expect(dayEndMs("2026-12-05", "Pacific/Kiritimati")).toBe(Date.UTC(2026, 11, 5, 10, 0));
+  });
+
+  it("follows a day: new audio now, an open conversation when it closes, the day at midnight, then nothing", async () => {
+    const { db, user } = await setup();
+    expect(await nextWorkAt(db, user.id, NOW)).toBeNull();
+
+    // Ends at 11:55 Prague; now is 12:00 and the gap is 10 min.
+    const endMs = prague(5, 11, 55);
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(5, 11, 50), endMs), ogg(1), { nowMs: NOW });
+    expect(await nextWorkAt(db, user.id, NOW)).toBe(NOW);
+
+    const api = openai();
+    await run(db, user.id, api, NOW);
+    const closes = endMs + 10 * 60_000 + 1;
+    expect(await nextWorkAt(db, user.id, NOW)).toBe(closes);
+    expect(await nextWorkAt(db, user.id, closes)).toBe(closes);
+
+    // Summarized once closed; the day waits for midnight.
+    await run(db, user.id, api, closes);
+    const midnight = Date.UTC(2026, 11, 5, 23, 0);
+    expect(await nextWorkAt(db, user.id, closes)).toBe(midnight);
+    expect((await getDay(db, user.id, "2026-12-05", closes))!.summary).toBeNull();
+
+    await run(db, user.id, api, midnight);
+    expect((await getDay(db, user.id, "2026-12-05", midnight))!.status).toBe("done");
+    expect(await nextWorkAt(db, user.id, midnight)).toBeNull();
+    expect(api.counts()).toEqual({ transcriptions: 1, summaries: 2 });
+  });
+
+  it("asks for a summary now, and comes back when a failure is due again", async () => {
+    const { db, user } = await setup();
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(4, 10, 0), prague(4, 10, 2)), ogg(1), { nowMs: NOW });
+    const down = mockFetch(() => json({ error: { message: "overloaded" } }, 503));
+    await processUser(db, SECRET, user.id, { deps: { fetch: down.fetch, sleep: async () => {} }, now: () => NOW });
+    expect(await nextWorkAt(db, user.id, NOW)).toBe(NOW + 2 * 60_000);
+
+    const api = openai();
+    await run(db, user.id, api, NOW + 2 * 60_000);
+    expect(await nextWorkAt(db, user.id, NOW + 2 * 60_000)).toBeNull(); // yesterday: all done in that run
+  });
+
+  it("does not send the phone back for work that gave up for good", async () => {
+    const { db, user } = await setup();
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(4, 10, 0), prague(4, 10, 2)), ogg(1), { nowMs: NOW });
+    await run(db, user.id, openai(), NOW);
+    expect(await nextWorkAt(db, user.id, NOW)).toBeNull();
+
+    // The conversation's summary failed every try: neither it nor its day is due again.
+    await db.update(conversations).set({ summarizedHash: null, attempts: MAX_ATTEMPTS });
+    expect(await nextWorkAt(db, user.id, NOW + 24 * 3600_000)).toBeNull();
+    const report = await run(db, user.id, openai(), NOW + 24 * 3600_000);
+    expect(report).toMatchObject({ transcribed: 0, conversations: 0, days: 0 });
+  });
+
+  it("a day asked for now is due at once, even before midnight", async () => {
+    const { db, user } = await setup();
+    await ingestChunk(db, SECRET, user.id, null, meta(prague(5, 11, 50), prague(5, 11, 55)), ogg(1), { nowMs: NOW });
+    const api = openai();
+    await run(db, user.id, api, NOW);
+    expect(await nextWorkAt(db, user.id, NOW)).toBeGreaterThan(NOW); // the conversation is still open
+    await requestDaySummary(db, user.id, "2026-12-05");
+    expect(await nextWorkAt(db, user.id, NOW)).toBe(NOW);
+    await run(db, user.id, api, NOW);
+    expect((await getDay(db, user.id, "2026-12-05", NOW))!.status).toBe("done");
+    expect(await nextWorkAt(db, user.id, NOW)).toBeNull();
   });
 });
 

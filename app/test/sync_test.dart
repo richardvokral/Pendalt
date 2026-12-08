@@ -39,6 +39,17 @@ class FakeServer {
   bool failLogs = false;
   String listStatus = 'done';
   int listChunks = 1, listTranscribed = 1;
+
+  /// The day list says when to come back ([nextCheckAt]; [checkNow]: working
+  /// now). False: an older server without it.
+  bool tellsWhen = true;
+  int? nextCheckAt;
+  bool checkNow = false;
+
+  /// Bumped to show progress in the day list.
+  int listVersion = 1;
+
+  int get dayLists => requests.where((r) => r == 'GET /api/v1/days').length;
   bool Function(int startMs)? reject;
 
   int get frames => chunks.fold(0, (n, c) => n + c['frames']!);
@@ -69,9 +80,10 @@ class FakeServer {
           jsonEncode({
             'timezone': 'Europe/Prague',
             'days': [
-              {'day': '2026-12-01', 'title': 'Planning day', 'status': listStatus, 'audioMs': 1000, 'chunkCount': 1, 'conversationCount': 1, 'startMs': 1, 'endMs': 2, 'updatedAt': 'u1#1',
+              {'day': '2026-12-01', 'title': 'Planning day', 'status': listStatus, 'audioMs': 1000, 'chunkCount': 1, 'conversationCount': 1, 'startMs': 1, 'endMs': 2, 'updatedAt': 'u1#$listVersion',
                'chunks': {'total': listChunks, 'transcribed': listTranscribed, 'pending': listChunks - listTranscribed, 'failed': 0}},
             ],
+            if (tellsWhen) 'nextCheckAt': checkNow ? DateTime.now().millisecondsSinceEpoch : nextCheckAt,
           }),
           200);
     }
@@ -235,6 +247,7 @@ void main() {
         httpClient: MockClient(server.handle),
         logs: box,
         errorLogDelay: const Duration(milliseconds: 50),
+        errorLogMinGap: Duration.zero,
       );
       addTearDown(withLogs.dispose);
       await withLogs.load();
@@ -391,6 +404,7 @@ void main() {
       server.listStatus = 'transcribing';
       server.listChunks = 4;
       server.listTranscribed = 1;
+      server.checkNow = true;
       await polling.syncNow();
       final row = polling.days.firstWhere((r) => r.day == '2026-12-01');
       expect(row.cloud!.transcribedPercent, 25);
@@ -398,10 +412,130 @@ void main() {
 
       server.listStatus = 'done';
       server.listTranscribed = 4;
+      server.checkNow = false;
       await Future<void>.delayed(const Duration(milliseconds: 400));
       final lists = server.requests.where((r) => r == 'GET /api/v1/days').length;
       expect(lists, 2); // one poll saw "done", then it stopped
       expect(polling.days.firstWhere((r) => r.day == '2026-12-01').cloud!.transcribedPercent, isNull);
+    });
+
+    test('calls the server only with new audio, when asked, or at the time it gave', () async {
+      await record(day, speech(t0, 60000));
+      await sync.syncNow(manual: false);
+      expect(server.requests, ['POST /api/v1/chunks', 'GET /api/v1/days', 'GET /api/v1/days/2026-12-01']);
+
+      // Nothing new and nothing waiting on the server: the pass stays on the phone.
+      server.requests.clear();
+      await sync.syncNow(manual: false);
+      await sync.syncNow(manual: false);
+      expect(server.requests, isEmpty);
+      expect(sync.status.value.message, 'Up to date');
+
+      // The button always asks.
+      await sync.syncNow();
+      expect(server.requests, ['GET /api/v1/days']);
+
+      // The server will have work shortly (a conversation closing): not before then, but then.
+      server.nextCheckAt = DateTime.now().millisecondsSinceEpoch + 300;
+      await sync.syncNow();
+      server.requests.clear();
+      await sync.syncNow(manual: false);
+      expect(server.requests, isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      expect(server.requests, ['GET /api/v1/days']);
+    });
+
+    test('follows the server while it works, slower while nothing changes, and stops when it is done', () async {
+      final following = SyncService(
+        baseDir: tmp,
+        settings: settings,
+        offloadRunning: () => false,
+        httpClient: MockClient(server.handle),
+        followUp: const Duration(milliseconds: 30),
+        maxFollowUp: const Duration(milliseconds: 120),
+      );
+      addTearDown(following.dispose);
+      await following.load();
+      server.checkNow = true; // stuck: "working", with no progress
+      await following.syncNow(manual: false);
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      // 30, 60, 120, 120 ms apart: about 6, not the 17 a fixed 30 ms would make.
+      expect(server.dayLists, inInclusiveRange(2, 8));
+
+      // Done, nothing waits: at most the call already planned, then quiet.
+      server.checkNow = false;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      final settled = server.dayLists;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(server.dayLists, settled);
+      expect(following.status.value.message, 'Up to date');
+    });
+
+    test('an older server without nextCheckAt is asked every pass, as before', () async {
+      server.tellsWhen = false;
+      await sync.syncNow(manual: false);
+      await sync.syncNow(manual: false);
+      expect(server.dayLists, 2);
+    });
+
+    test('log lines wait for a call made anyway; error lines go on their own, at most every errorLogMinGap', () async {
+      final box = await LogOutbox.load(tmp);
+      final withLogs = SyncService(
+        baseDir: tmp,
+        settings: settings,
+        offloadRunning: () => false,
+        httpClient: MockClient(server.handle),
+        logs: box,
+        errorLogDelay: const Duration(milliseconds: 20),
+        errorLogMinGap: const Duration(milliseconds: 400),
+      );
+      addTearDown(withLogs.dispose);
+      await withLogs.load();
+      LogRecord line(String level, String msg) => LogRecord(DateTime.now(), level, msg);
+      await withLogs.syncNow(manual: false); // first pass: learns the day list
+
+      box.add(line('info', 'RecordingController: reconnected'));
+      await withLogs.syncNow(manual: false); // nothing new: no call, the line waits
+      expect(server.logBatches, isEmpty);
+      expect(box.pending, 1);
+
+      box.add(line('error', 'FBP: connect failed'));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(server.logBatches, hasLength(1));
+      expect(box.pending, 0);
+
+      // The same error again soon after: it waits out the gap.
+      box.add(line('error', 'FBP: connect failed'));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(box.pending, 1);
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      expect(box.pending, 0);
+      expect(server.logBatches, hasLength(2));
+    });
+
+    test('asking for a day summary fetches the day list again while the server works on it', () async {
+      final watching = SyncService(
+        baseDir: tmp,
+        settings: settings,
+        offloadRunning: () => false,
+        httpClient: MockClient(server.handle),
+        processingPoll: const Duration(milliseconds: 50),
+      );
+      addTearDown(watching.dispose);
+      await watching.load();
+      await watching.syncNow(manual: false);
+      expect(server.dayLists, 1);
+
+      server.checkNow = true;
+      await watching.summarizeDay('2026-12-01');
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(server.dayLists, greaterThanOrEqualTo(2));
+      server.checkNow = false;
+      server.listVersion = 2;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final done = server.dayLists;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(server.dayLists, done);
     });
 
     test('no server: nothing is sent and the status says where to add it', () async {

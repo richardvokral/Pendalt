@@ -21,4 +21,20 @@ export function clock(ms: number, tz: string): string {
   return f.format(new Date(ms));
 }
 
+/** The midnight that ends [day] (yyyy-mm-dd) in [tz]: the first epoch ms whose [dayKey] is later. */
+export function dayEndMs(day: string, tz: string): number {
+  const [y, m, d] = day.split("-").map(Number);
+  const MIN = 60_000;
+  // Local midnight lies within ±14 h of UTC midnight; search a minute-wide boundary around it.
+  const utcMidnight = Date.UTC(y, m - 1, d + 1);
+  let lo = Math.floor((utcMidnight - 15 * 3_600_000) / MIN); // still [day]
+  let hi = Math.ceil((utcMidnight + 15 * 3_600_000) / MIN); // after it
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (dayKey(mid * MIN, tz) > day) hi = mid;
+    else lo = mid;
+  }
+  return hi * MIN;
+}
+
 export const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;

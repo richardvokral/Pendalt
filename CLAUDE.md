@@ -29,6 +29,11 @@ app's sync with it are built; they wait on the on-phone check (section 5).
   encrypted in the database, not in env vars.
 - **One user now, never block more:** every table has `user_id`, and all queries
   are scoped by it.
+- **Database cost:** Neon bills the time its compute is awake (it suspends
+  after 5 idle minutes). The app calls the server only with a reason: audio to
+  upload, the buttons, or the server's `nextCheckAt` (see decisions.md "the
+  database is woken only with a reason"). Don't add periodic requests or
+  queries that run with nothing new.
 
 | Phase | Done when |
 |---|---|

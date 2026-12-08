@@ -12,15 +12,20 @@ import { requireKey } from "./keys";
 import { logServer } from "./logs";
 import { transcribeAndStore } from "./pipeline";
 import { getSettings, type Settings } from "./settings";
-import { clock, dayKey } from "./time";
+import { clock, dayEndMs, dayKey } from "./time";
 
 // Uploaded chunks → transcripts → conversations → day summaries.
 //
-// Runs after every phone request (Next's after()), so there is no scheduler:
-// the phone syncs every few minutes and each sync moves the work along. A
-// per-user lease keeps two runs from doing the same work. Every step is
-// idempotent and keyed by content hashes, so a run cut off half-way only
-// leaves work for the next one.
+// Runs after phone requests (Next's after()), so there is no scheduler: each
+// upload, and each day-list request while work is due, moves the work along.
+// [nextWorkAt] tells the phone when to come back, so with nothing new it
+// stays away and the database can sleep. A per-user lease keeps two runs from
+// doing the same work. Every step is idempotent and keyed by content hashes,
+// so a run cut off half-way only leaves work for the next one.
+//
+// Each step is a plan (what is due now, and when the rest will be) and the
+// work on what is due; the run and [nextWorkAt] read the same plans, so the
+// phone is never sent back for work a run would not do.
 
 export const MAX_ATTEMPTS = 5;
 /** 2, 4, 8, 16, 32 minutes between retries. */
@@ -74,6 +79,45 @@ export async function processUser(db: Db, secret: string, userId: string, opts: 
 
 type Ctx = { db: Db; secret: string; userId: string; settings: Settings; report: ProcessReport; deps?: Deps; now: () => number };
 
+/** What one step would do now, and the earliest time it has more to do (null: nothing waits). */
+type Plan<T> = { due: T[]; laterAt: number | null };
+
+const earliest = (a: number | null, b: number): number => (a === null ? b : Math.min(a, b));
+
+/** Sorts [candidates] by when each is due ([dueAt]): now or before, or later. */
+function planOf<T>(candidates: T[], dueAt: (c: T) => number, nowMs: number): Plan<T> {
+  const plan: Plan<T> = { due: [], laterAt: null };
+  for (const c of candidates) {
+    const at = dueAt(c);
+    if (at <= nowMs) plan.due.push(c);
+    else plan.laterAt = earliest(plan.laterAt, at);
+  }
+  return plan;
+}
+
+/** A failure is tried again [retryDelayMs] after it was recorded; a first try is due at once. */
+const retryAt = (attempts: number, updatedAt: Date) => (attempts === 0 ? 0 : updatedAt.getTime() + retryDelayMs(attempts));
+
+/**
+ * When processing next has something to do for [userId]: [nowMs] if a run
+ * would do something now (or one is doing it), a later time if work is waiting
+ * for one (an open conversation closing, a retry, a day ending at midnight),
+ * or null if nothing waits: then only new audio (or someone asking) brings
+ * work. Read-only. The phone calls again at this time instead of every few
+ * minutes, so with nothing new the database is not woken.
+ */
+export async function nextWorkAt(db: Db, userId: string, nowMs = Date.now()): Promise<number | null> {
+  const settings = await getSettings(db, userId);
+  const plans: Plan<unknown>[] = await Promise.all([
+    planTranscription(db, userId, nowMs),
+    planRebuilds(db, userId),
+    planConversationSummaries(db, userId, settings, nowMs),
+    planDaySummaries(db, userId, settings, nowMs),
+  ]);
+  if (plans.some((p) => p.due.length > 0)) return nowMs;
+  return plans.reduce<number | null>((at, p) => (p.laterAt === null ? at : earliest(at, p.laterAt)), null);
+}
+
 /** True if this caller now holds the lease (free, or the holder's ran out). */
 export async function claimLease(db: Db, userId: string, name: string, nowMs: number): Promise<boolean> {
   const until = new Date(nowMs + LEASE_MS);
@@ -87,17 +131,19 @@ export async function claimLease(db: Db, userId: string, name: string, nowMs: nu
 
 // --- 1. Transcription ---------------------------------------------------------
 
-async function transcribePending(ctx: Ctx): Promise<number> {
-  const { db, userId, now } = ctx;
+/** New chunks, and failed ones whose retry time came. */
+async function planTranscription(db: Db, userId: string, nowMs: number): Promise<Plan<typeof chunks.$inferSelect>> {
   const candidates = await db
     .select()
     .from(chunks)
     .where(and(eq(chunks.userId, userId), or(eq(chunks.status, "pending"), and(eq(chunks.status, "failed"), lt(chunks.attempts, MAX_ATTEMPTS)))))
     .orderBy(asc(chunks.startMs))
     .limit(30);
-  const due = candidates
-    .filter((c) => c.status === "pending" || c.updatedAt.getTime() <= now() - retryDelayMs(c.attempts))
-    .slice(0, 3);
+  return planOf(candidates, (c) => (c.status === "pending" ? 0 : retryAt(c.attempts, c.updatedAt)), nowMs);
+}
+
+async function transcribePending(ctx: Ctx): Promise<number> {
+  const due = (await planTranscription(ctx.db, ctx.userId, ctx.now())).due.slice(0, 3);
   // One at a time, in time order: each chunk gets the previous one's text as context.
   for (const c of due) await transcribeChunk(ctx, c);
   return due.length;
@@ -192,12 +238,18 @@ export function groupChunks(rows: ChunkRow[], gapMs: number): ChunkGroup[] {
   }));
 }
 
-async function rebuildDirtyDays(ctx: Ctx): Promise<number> {
-  const dirty = await ctx.db
+/** Days whose chunks changed since their conversations were built: always due. */
+async function planRebuilds(db: Db, userId: string): Promise<Plan<{ day: string; version: number }>> {
+  const dirty = await db
     .select({ day: days.day, version: days.version })
     .from(days)
-    .where(and(eq(days.userId, ctx.userId), eq(days.dirty, true)))
+    .where(and(eq(days.userId, userId), eq(days.dirty, true)))
     .limit(5);
+  return { due: dirty, laterAt: null };
+}
+
+async function rebuildDirtyDays(ctx: Ctx): Promise<number> {
+  const dirty = (await planRebuilds(ctx.db, ctx.userId)).due;
   for (const d of dirty) {
     await rebuildDay(ctx, d.day, d.version);
     ctx.report.rebuiltDays++;
@@ -273,14 +325,26 @@ async function rebuildDay(ctx: Ctx, day: string, version: number): Promise<void>
 
 // --- 3. Conversation summaries -----------------------------------------------
 
-async function summarizeConversations(ctx: Ctx): Promise<number> {
-  const { db, userId, settings, now } = ctx;
+const conversationToSummarize = {
+  id: conversations.id,
+  day: conversations.day,
+  startMs: conversations.startMs,
+  endMs: conversations.endMs,
+  chunkIds: conversations.chunkIds,
+  contentHash: conversations.contentHash,
+  attempts: conversations.attempts,
+  updatedAt: conversations.updatedAt,
+};
+type ConversationToSummarize = { [K in keyof typeof conversationToSummarize]: (typeof conversations.$inferSelect)[K] };
+
+/** Transcribed conversations without a current summary, due once closed (and past any retry wait). */
+async function planConversationSummaries(db: Db, userId: string, settings: Settings, nowMs: number): Promise<Plan<ConversationToSummarize>> {
   const gapMs = settings.days.conversationGapMinutes * 60_000;
-  const forcedDays = (
-    await db.select({ day: days.day }).from(days).where(and(eq(days.userId, userId), eq(days.summarizeNow, true)))
-  ).map((d) => d.day);
+  const forcedDays = new Set(
+    (await db.select({ day: days.day }).from(days).where(and(eq(days.userId, userId), eq(days.summarizeNow, true)))).map((d) => d.day),
+  );
   const candidates = await db
-    .select()
+    .select(conversationToSummarize)
     .from(conversations)
     .where(
       and(
@@ -288,18 +352,22 @@ async function summarizeConversations(ctx: Ctx): Promise<number> {
         eq(conversations.transcribed, true),
         or(isNull(conversations.summarizedHash), ne(conversations.summarizedHash, conversations.contentHash)),
         lt(conversations.attempts, MAX_ATTEMPTS),
-        // Closed: no speech for a whole gap since it ended (or the day is asked for now).
-        forcedDays.length ? or(lt(conversations.endMs, now() - gapMs), inArray(conversations.day, forcedDays)) : lt(conversations.endMs, now() - gapMs),
       ),
     )
     .orderBy(asc(conversations.startMs))
-    .limit(10);
-  const due = candidates.filter((c) => c.attempts === 0 || c.updatedAt.getTime() <= now() - retryDelayMs(c.attempts)).slice(0, 2);
+    .limit(50);
+  // Closed: no speech for a whole gap since it ended (or its day is asked for now).
+  const closedAt = (c: ConversationToSummarize) => (forcedDays.has(c.day) ? 0 : c.endMs + gapMs + 1);
+  return planOf(candidates, (c) => Math.max(closedAt(c), retryAt(c.attempts, c.updatedAt)), nowMs);
+}
+
+async function summarizeConversations(ctx: Ctx): Promise<number> {
+  const due = (await planConversationSummaries(ctx.db, ctx.userId, ctx.settings, ctx.now())).due.slice(0, 2);
   for (const c of due) await summarizeConversation(ctx, c);
   return due.length;
 }
 
-async function summarizeConversation(ctx: Ctx, c: typeof conversations.$inferSelect): Promise<void> {
+async function summarizeConversation(ctx: Ctx, c: ConversationToSummarize): Promise<void> {
   const { db, secret, userId, settings, report, deps, now } = ctx;
   const tz = settings.days.timezone;
   const current = and(eq(conversations.id, c.id), eq(conversations.contentHash, c.contentHash));
@@ -381,45 +449,70 @@ export function dayContentHash(convs: { contentHash: string; empty: boolean; sum
   return sha(convs.map((c) => `${c.contentHash}:${c.empty ? "E" : sha(c.summary ?? "")}`).join(","));
 }
 
-async function summarizeDays(ctx: Ctx): Promise<number> {
-  const { db, userId, settings, now } = ctx;
-  const today = dayKey(now(), settings.days.timezone);
+const conversationOfDay = {
+  day: conversations.day,
+  startMs: conversations.startMs,
+  endMs: conversations.endMs,
+  title: conversations.title,
+  summary: conversations.summary,
+  empty: conversations.empty,
+  contentHash: conversations.contentHash,
+  summarizedHash: conversations.summarizedHash,
+};
+type ConversationOfDay = { [K in keyof typeof conversationOfDay]: (typeof conversations.$inferSelect)[K] };
+type DayToSummarize = { day: typeof days.$inferSelect; convs: ConversationOfDay[]; hash: string };
+
+/**
+ * Days whose conversations are all summarized and whose summary is missing or
+ * older than them: due after the day's midnight in the user's time zone (or
+ * now, when asked for) and past any retry wait. [upToDate]: days asked for
+ * whose summary is already current (their request is cleared).
+ */
+async function planDaySummaries(
+  db: Db,
+  userId: string,
+  settings: Settings,
+  nowMs: number,
+): Promise<Plan<DayToSummarize> & { upToDate: string[] }> {
+  const tz = settings.days.timezone;
   const candidates = await db
     .select()
     .from(days)
-    .where(
-      and(
-        eq(days.userId, userId),
-        eq(days.dirty, false),
-        gt(days.chunkCount, 0),
-        lt(days.attempts, MAX_ATTEMPTS),
-        or(lt(days.day, today), eq(days.summarizeNow, true)),
-      ),
-    )
+    .where(and(eq(days.userId, userId), eq(days.dirty, false), gt(days.chunkCount, 0), lt(days.attempts, MAX_ATTEMPTS)))
     .orderBy(desc(days.day))
-    .limit(20);
-  let did = 0;
+    .limit(21);
+  if (!candidates.length) return { due: [], laterAt: null, upToDate: [] };
+  const convRows = await db
+    .select(conversationOfDay)
+    .from(conversations)
+    .where(and(eq(conversations.userId, userId), inArray(conversations.day, candidates.map((d) => d.day))))
+    .orderBy(asc(conversations.startMs));
+  const ready: DayToSummarize[] = [];
+  const upToDate: string[] = [];
   for (const d of candidates) {
-    if (did >= 2) break;
-    if (d.attempts > 0 && d.updatedAt.getTime() > now() - retryDelayMs(d.attempts)) continue;
-    const convs = await db
-      .select()
-      .from(conversations)
-      .where(and(eq(conversations.userId, userId), eq(conversations.day, d.day)))
-      .orderBy(asc(conversations.startMs));
-    if (!convs.length || convs.some((c) => c.summarizedHash !== c.contentHash)) continue; // not ready yet
+    const convs = convRows.filter((c) => c.day === d.day);
+    if (!convs.length || convs.some((c) => c.summarizedHash !== c.contentHash)) continue; // its conversations come first
     const hash = dayContentHash(convs);
     if (d.summarizedHash === hash) {
-      if (d.summarizeNow) await db.update(days).set({ summarizeNow: false }).where(and(eq(days.userId, userId), eq(days.day, d.day)));
+      if (d.summarizeNow) upToDate.push(d.day);
       continue;
     }
-    did++;
-    await summarizeDay(ctx, d, convs, hash);
+    ready.push({ day: d, convs, hash });
   }
-  return did;
+  const endedAt = (x: DayToSummarize) => (x.day.summarizeNow ? 0 : dayEndMs(x.day.day, tz));
+  return { ...planOf(ready, (x) => Math.max(endedAt(x), retryAt(x.day.attempts, x.day.updatedAt)), nowMs), upToDate };
 }
 
-async function summarizeDay(ctx: Ctx, d: typeof days.$inferSelect, convs: (typeof conversations.$inferSelect)[], hash: string): Promise<void> {
+async function summarizeDays(ctx: Ctx): Promise<number> {
+  const { db, userId } = ctx;
+  const plan = await planDaySummaries(db, userId, ctx.settings, ctx.now());
+  for (const day of plan.upToDate) await db.update(days).set({ summarizeNow: false }).where(and(eq(days.userId, userId), eq(days.day, day)));
+  const due = plan.due.slice(0, 2);
+  for (const x of due) await summarizeDay(ctx, x.day, x.convs, x.hash);
+  return due.length;
+}
+
+async function summarizeDay(ctx: Ctx, d: typeof days.$inferSelect, convs: ConversationOfDay[], hash: string): Promise<void> {
   const { db, secret, userId, settings, report, deps, now } = ctx;
   const tz = settings.days.timezone;
   const where = and(eq(days.userId, userId), eq(days.day, d.day));

@@ -26,7 +26,8 @@ export async function POST(request: Request) {
   try {
     const bytes = new Uint8Array(await request.arrayBuffer());
     const result = await ingestChunk(db, appSecret(), device.userId, device.tokenId, meta, bytes);
-    processAfterResponse(device.userId);
+    // A retried upload brings nothing new; its first upload started the work.
+    if (result.status === "new") processAfterResponse(device.userId);
     return Response.json(result, { status: result.status === "new" ? 201 : 200 });
   } catch (e) {
     if (e instanceof BadChunk) return Response.json({ error: e.message }, { status: 400 });

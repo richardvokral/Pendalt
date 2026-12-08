@@ -426,6 +426,48 @@ guide to the pendant in the app.
 - **The Pendant tab scrolls as a whole**: the new card no longer fit a phone
   screen with the scan results under a fixed column.
 
+## M2: the database is woken only with a reason (2026-12-08)
+
+The user pays Neon for the time the compute is awake and asked that nothing be
+used when there is nothing new. Neon's consumption showed 900 CU-seconds in
+nearly every hour from 2026-12-06 09:00 to 2026-12-08 08:37 UTC, nights
+included: 0.25 CU never suspended. Cause: the app synced every 5 minutes and
+every sync called `GET /api/v1/days`, which read the database and started a
+processing run (lease write, about six selects, lease delete). Neon suspends
+after 5 idle minutes (fixed on the Launch plan), so a call every 5 minutes kept
+it awake around the clock.
+
+- **The server says when it next has work.** `GET /api/v1/days` returns
+  `nextCheckAt` (epoch ms or null) from `nextWorkAt()`: now if a run would do
+  something (new chunks, a changed day, a retry that came due, a closed
+  conversation, a finished day), else the earliest later moment (a
+  conversation closing a gap after its end, a retry, the local midnight that
+  ends a day whose conversations are summarized), else null. Each processing
+  step is now a plan (due now / due later) plus the work. The run and
+  `nextWorkAt()` read the same plans, so the phone is never sent back for
+  work a run would not do (e.g. something that failed 5 times).
+- **Runs start only when there is work**: `GET /days` starts one only when
+  something is due, and `POST /chunks` only for new audio (not a retried upload).
+- **The app calls only with a reason**: audio to upload, the buttons, a day
+  summary asked for, or the server's time. Passes still run every 5 minutes on
+  the phone (cutting and settling audio); with nothing new they make no request.
+  While the server says it is working, the app fetches again after 2 minutes to
+  show the result and learn the next time. That gap doubles (up to an hour)
+  while the list shows no progress, so stuck work cannot keep the database
+  awake. After "Sync now" or a summary request it still polls every 30 s for
+  up to 10 minutes while the server works. Background uploads no longer start
+  that close polling. An older server without `nextCheckAt` is asked every
+  pass, as before.
+- **Log lines ride along** with calls made anyway. Error lines still go on
+  their own (30 s after), but at most every 30 minutes: a pendant out of
+  reach logs a connect error on every retry. The outbox also flushes at 1000
+  waiting lines (its cap is 2000).
+- Expected effect: with nothing recorded (nights, pendant off or silent) the
+  database stays asleep, apart from one wake around midnight for the day
+  summary and a follow-up to fetch it. Days with speech still wake it while
+  audio is uploaded and processed. Each wake costs at least the 5 idle
+  minutes Neon waits before suspending.
+
 ## Toolchain / SDK
 
 - Pinned package versions (resolved): flutter_blue_plus 2.3.9,
@@ -439,6 +481,16 @@ guide to the pendant in the app.
   Flutter past 3.44.
 
 ## Verification status
+
+- ✅ In-container (database woken only with a reason, 2026-12-08): `flutter test`
+  green (172 tests), adding: no request on a pass with nothing new, the button
+  always asks, the server's time is kept (not before, then once), follow-ups
+  slow down while nothing changes and stop when nothing waits, older servers
+  are asked every pass, log lines wait for a call, error lines rate-limited, a
+  summary request is followed. Web: 52 tests (`nextWorkAt` through a whole
+  day: new audio, open conversation, closing, midnight, done; retries; work
+  that gave up is not due; "summarize now"; local midnight across DST), lint,
+  types, build. Not yet on the phone: Neon's hourly consumption with the new app.
 
 - ✅ In-container (stuck pages, button, guide, 2026-12-06): `flutter test`
   green (167 tests), adding the resume gap (reported with its range and time;

@@ -52,12 +52,23 @@ class CloudDayList {
   final String timezone;
   final List<CloudDayItem> days;
 
+  /// When the server next has work (epoch ms): at or before the time of the
+  /// answer, it is working now; later, it needs no call before then unless
+  /// there is new audio; null, none until there is.
+  final int? nextCheckAt;
+
+  /// The server says when to come back ([nextCheckAt]). An older server
+  /// doesn't: then every pass asks it, as before.
+  final bool tellsWhenToCheck;
+
   CloudDayList.fromJson(Map<String, dynamic> j)
       : timezone = _str(j['timezone']) ?? '',
         days = [
           for (final d in (j['days'] is List ? j['days'] as List : const []))
             if (d is Map<String, dynamic>) CloudDayItem.fromJson(d),
-        ];
+        ],
+        nextCheckAt = _intOrNull(j['nextCheckAt']),
+        tellsWhenToCheck = j.containsKey('nextCheckAt');
 }
 
 class TranscriptPiece {
